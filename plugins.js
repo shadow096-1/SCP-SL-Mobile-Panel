@@ -139,8 +139,13 @@ async function upload(roots, dataDir, port, kind, name, bytes, replace = false) 
   await fs.mkdir(root, { recursive: true });
   if (await exists(disabled)) throw new HttpError(409, '同名插件已停用，请先启用或改名');
   const present = await exists(full);
+  if (present) {
+    const info = await safeFile(full);
+    if (info.size === bytes.length && (await fs.readFile(full)).equals(bytes)) {
+      return { kind, name, enabled: true, backup: null, restartRequired: true, alreadyUploaded: true };
+    }
+  }
   if (present && !replace) throw new HttpError(409, '同名插件已存在，确认替换后再上传');
-  if (present) await safeFile(full);
   const temporary = path.join(root, `.${crypto.randomBytes(8).toString('hex')}.tmp`);
   const displaced = temporary + '.old';
   let backup = null;

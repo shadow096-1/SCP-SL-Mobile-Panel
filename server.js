@@ -504,6 +504,10 @@ async function start() {
       }
       return fail(res, 404, '页面不存在');
     } catch (error) {
+      if (error.code === 'ECONNRESET' || req.aborted || res.destroyed) {
+        console.warn(`[面板] 请求连接中断：${req.method} ${String(req.url || '').split('?')[0]}`);
+        return;
+      }
       const status = error.status || (error.code === 'ENOENT' ? 404 : 500);
       if (status === 500) console.error(error);
       fail(res, status, status === 500 ? '服务器内部错误' : error.message);

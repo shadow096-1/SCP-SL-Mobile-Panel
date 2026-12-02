@@ -761,9 +761,19 @@ byId('plugin-upload-form').addEventListener('submit', async event => {
   const button = event.currentTarget.querySelector('button');
   button.disabled = true;
   try {
-    await panelApi(`/api/plugins/upload?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(file.name)}&replace=${replace}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
-    });
+    const url = `/api/plugins/upload?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(file.name)}&replace=${replace}`;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      try {
+        await panelApi(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+        break;
+      } catch (error) {
+        const disconnected = error instanceof TypeError || error.message === '服务器响应无法读取';
+        if (!disconnected) throw error;
+        if (attempt === 4) throw new Error('上传连接连续中断 4 次。请检查公网连接，或在服务器本机打开面板上传。');
+        panelToast(`上传连接中断，正在重试（${attempt + 1}/4）…`, true);
+        await new Promise(resolve => setTimeout(resolve, attempt * 1200));
+      }
+    }
     panelToast('插件上传成功；重启游戏服务后生效');
     byId('plugin-file').value = '';
     await refreshPlugins();
