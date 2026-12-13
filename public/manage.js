@@ -47,7 +47,15 @@ async function refreshServers() {
     }
     picker.value = window.panelServerId;
     renderServers();
-  } catch (error) { panelToast(`读取服务器列表失败：${error.message}`, true); }
+  } catch (error) {
+    const picker = byId('server-select');
+    picker.replaceChildren();
+    const option = document.createElement('option');
+    option.textContent = '服务器列表读取失败';
+    option.value = '';
+    picker.append(option);
+    panelToast(`读取服务器列表失败：${error.message}`, true);
+  }
 }
 
 function renderServers() {
@@ -900,10 +908,13 @@ byId('plugin-upload-form').addEventListener('submit', async event => {
   finally { button.disabled = false; }
 });
 
-window.addEventListener('panel-login', () => {
+function onPanelLogin() {
   applyAccess();
   window.panelServersReady = refreshServers();
-});
+}
+window.addEventListener('panel-login', onPanelLogin);
+// Also recover if an older cached app.js has already restored the session.
+if (window.panelUser) onPanelLogin();
 setInterval(() => {
   if (byId('app').hidden) return;
   if (activeView === 'dashboard') refreshGame();

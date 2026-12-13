@@ -364,4 +364,12 @@ $('close-backups').addEventListener('click', () => $('backup-dialog').close());
 document.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); save(); } });
 window.addEventListener('beforeunload', event => { if (isDirty()) { event.preventDefault(); event.returnValue = ''; } });
 
-api('/api/session').then(async state => { if (state.authenticated) { showApp(state.user); await window.panelServersReady; await refreshFiles(); } else showLogin(); }).catch(error => { showLogin(); toast(error.message, true); });
+// Wait until every deferred page script has registered its login listeners.
+// A fast /api/session response could otherwise dispatch panel-login before
+// manage.js was ready, leaving the server picker empty for the whole session.
+window.addEventListener('DOMContentLoaded', () => {
+  api('/api/session').then(async state => {
+    if (state.authenticated) { showApp(state.user); await window.panelServersReady; await refreshFiles(); }
+    else showLogin();
+  }).catch(error => { showLogin(); toast(error.message, true); });
+});
