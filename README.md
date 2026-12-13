@@ -1,9 +1,10 @@
-# SCP:SL 手机管理面板 2.7.10
+# SCP:SL 手机管理面板 2.8.0
 
 一个安装在 **Windows 游戏服务器**上的轻量网页面板。用电脑或手机浏览器管理 SCP: Secret Laboratory 配置、EXILED / LabAPI 插件，并通过 LocalAdmin.exe 查看游戏状态、重启和查询玩家。完整包已包含 Node.js 运行环境，不需要另外安装 Node.js 或 npm 依赖。
 
 ## 功能
 
+- 在同一台 Windows 电脑上添加、切换和管理多台 SCP:SL 游戏服务器；每台使用独立的 LocalAdmin.exe 路径和游戏端口，面板分别保存玩家记录、待生效修改、控制台输出和无人重启设置
 - 自动识别 `%APPDATA%\SCP Secret Laboratory\config\<端口>\config_*.txt`
 - 自动识别 `%APPDATA%\EXILED\Configs\*.yml` / `*.yaml`
 - 浏览和编辑 EXILED 子目录及 LabAPI `configs` 中的 YAML / TXT 配置
@@ -42,7 +43,9 @@
 
 升级到 2.2.0 后，可在手机面板的“总控制 → 更新手机面板”选择新版**更新包 ZIP**。更新前先关闭由面板启动的游戏服务；上传安装后，面板会自动重启。首次从更早版本升级仍需按上面的覆盖文件步骤，因为旧版没有手机更新入口。
 
-**本次 2.7.10 同时提供完整包和精简更新包。** 已安装 2.7.9 的服务器，可先在面板关闭由它启动的游戏，然后在手机“总控制 → 更新手机面板”上传 `SCP-SL-Mobile-Panel-v2.7.10-update.zip`；面板会保留 `data` 和 `config.ps1`，安装后自动重新启动。全新安装请下载 `SCP-SL-Mobile-Panel-v2.7.10-full.zip`，解压后按下文启动。完整包超过更新接口的 8 MB 限制，不能从手机更新入口上传。
+**本次 2.8.0 同时提供完整包和精简更新包。** 已安装 2.7.10 的服务器，先在面板中关闭所有由它启动的游戏服务器，再在手机“总控制 → 更新手机面板”上传 `SCP-SL-Mobile-Panel-v2.8.0-update.zip`；面板会保留 `data` 和 `config.ps1`，安装后自动重新启动。全新安装请下载 `SCP-SL-Mobile-Panel-v2.8.0-full.zip`，解压后按下文启动。完整包超过更新接口的 8 MB 限制，不能从手机更新入口上传。
+
+**多服务器：** 主账号在“总控制 → 管理游戏服务器”填写第二台服务器的名称、LocalAdmin.exe 完整路径和未占用端口。例如 15.0 独立测试服可用 `D:\SCPSL-15-Test\LocalAdmin.exe` 与 `7778`；安装目录必须先存在。页面顶端的下拉框切换当前服务器，之后启动、关闭、控制台、玩家、插件和配置操作都针对选中的实例。旧版的原服务器自动成为“主服务器”，原密码、玩家记录与设置继续保留。新服务器的数据保存在 `data/servers/<ID>/`。从面板移除服务器不会删除游戏安装目录或历史记录。所有实例需在安装面板的同一台 Windows 电脑上运行；此功能不通过 SSH 连接另一台 Windows 主机。相同 Windows 账户下的 EXILED 插件目录、无端口的 EXILED 配置和 LabAPI `global` 插件目录仍然共享；需要隔离测试服插件时，优先使用按端口安装的 LabAPI 插件，或者使用独立的 Windows 账户。面板更新前需停止所有由面板管理的游戏服务器。
 
 **无人自动重启：** 在“总控制 → 游戏控制”设置 0–1440 分钟并保存，运行中也能更改。默认 1 天；从 2.7.8 升级时，旧设置若为 30 分钟会自动改成 1 天，该版本无法区分原默认值和手动保存的 30 分钟。升级后手动设置的时长会保留，包括手动选择的 30 分钟。面板从 LocalAdmin 的玩家连接与离开日志判断是否有人在线。游戏进入可接待玩家状态且当前无人时开始计时；达到时长后发送 `exit`，等待 LocalAdmin 退出，再由面板重新启动。一次无人时段最多执行一次；玩家加入后重新计时。此功能只控制由面板启动的 SCP:SL 游戏进程，不重启 Windows。若游戏没有输出可识别的离开日志，在线名单可能滞后，可点击“立即查询玩家”校准。
 
@@ -138,7 +141,7 @@ $env:SCP_PANEL_LABAPI_ROOT = 'C:\Users\GameUser\AppData\Roaming\SCP Secret Labor
 - 控制台输入仅发送单行命令给面板启动的 LocalAdmin。输入 `qqmsg 中文消息` 时，面板会把正文转换成 UTF-8 Base64，并向 LocalAdmin 发送 `qqmsg64`，避免 LocalAdmin 的输入编码破坏中文；服务器需安装支持 `qqmsg64` 的 QqConsoleBridge 插件。其他命令保持原样。主账号或具有“输入 LocalAdmin 控制台命令”权限的账号可使用；操作记录保存命令和参数，但会隐藏消息正文和疑似密码、令牌参数。是否被游戏接受取决于 LocalAdmin 和插件实际支持的命令。
 - 手机更新只替换面板代码文件，不会更新 SCP:SL 游戏程序。更新包限 8 MB，安装前检查版本和文件，并把旧代码备份到 `data/panel-update-backups/`。只上传你信任的更新包。
 - 面板显示的 CPU / 内存是**整台 Windows 服务器**的指标。游戏是否已完全可加入，需等待 LocalAdmin 控制台出现 `Waiting for players`。
-- LocalAdmin.exe 路径和端口保存在 `data/game-control.json`。运行面板的 Windows 账户需能执行游戏程序并访问同一账户的 AppData。
+- 主服务器的 LocalAdmin.exe 路径和端口保存在 `data/game-control.json`，新增服务器保存在 `data/servers/<ID>/game-control.json`。运行面板的 Windows 账户需能执行各游戏程序并访问同一账户的 AppData。
 - 若多个管理员同时编辑同一文件，后保存的人会收到冲突提示，需要重新加载。
 
 ## 开发验证

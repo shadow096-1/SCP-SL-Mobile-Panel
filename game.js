@@ -3,6 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const storage = require('./storage');
@@ -231,6 +232,7 @@ class GameManager {
     if (!CONSOLE_ENCODINGS.has(consoleEncoding)) throw new HttpError(400, '控制台文字编码无效');
     const info = await fs.stat(executable).catch(() => null);
     if (!info?.isFile()) throw new HttpError(400, '服务器上找不到 LocalAdmin.exe');
+    await fs.mkdir(this.dataDir, { recursive: true });
     this.config = { executable: path.resolve(executable), port, playersCommand: playersCommand.trim(), consoleEncoding,
       idleRestartMinutes: this.config.idleRestartMinutes, idleRestartCustomized: this.config.idleRestartCustomized };
     await fs.writeFile(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
@@ -309,9 +311,10 @@ class GameManager {
       }
       const raw = stdout.trim() ? JSON.parse(stdout.trim()) : [];
       const all = Array.isArray(raw) ? raw : [raw];
-      const items = all.filter(item => item && Number(item.ProcessId) !== this.child?.pid).map(item => ({
+      const managed = this.managedPids?.() || new Set();
+      const items = all.filter(item => item && Number(item.ProcessId) !== this.child?.pid && !managed.has(Number(item.ProcessId))).map(item => ({
         pid: Number(item.ProcessId), executable: item.ExecutablePath || '', commandLine: item.CommandLine || '',
-      }));
+      })).filter(item => this.matchesExternal(item));
       this.externalCache = { expires: Date.now() + 12000, items };
       return items;
     } catch (error) {
@@ -321,13 +324,25 @@ class GameManager {
         });
         const items = stdout.split(/\r?\n/).map(line => /^"LocalAdmin\.exe","(\d+)"/i.exec(line.trim())).filter(Boolean)
           .map(match => ({ pid: Number(match[1]), executable: '', commandLine: '' }))
-          .filter(item => item.pid !== this.child?.pid);
+          .filter(item => item.pid !== this.child?.pid && !(this.managedPids?.() || new Set()).has(item.pid));
         this.externalCache = { expires: Date.now() + 12000, items };
         return items;
       } catch {
         throw new HttpError(503, `无法检查现有 LocalAdmin 进程：${error.message}`);
       }
     }
+  }
+
+  matchesExternal(item) {
+    const command = String(item.commandLine || '');
+    const commandPort = /LocalAdmin\.exe"?\s+(\d{1,5})(?:\s|$)/i.exec(command)?.[1];
+    if (commandPort) return Number(commandPort) === this.config.port;
+    if (this.config.executable && item.executable) {
+      return path.resolve(item.executable).toLowerCase() === path.resolve(this.config.executable).toLowerCase();
+    }
+    // When Windows hides process command lines, stay conservative about a
+    // possible port conflict rather than launching a second LocalAdmin.
+    return true;
   }
 
   append(chunk) {
@@ -517,4 +532,128 @@ class GameManager {
   }
 }
 
-module.exports = { GameManager, ConsoleLineDecoder, encodeQqConsoleCommand };
+class ServerRegistry {
+  constructor(dataDir, roots) {
+    this.dataDir = dataDir;
+    this.roots = roots;
+    this.file = path.join(dataDir, 'servers.json');
+    this.entries = [{ id: 'main', name: '主服务器' }];
+    this.games = new Map();
+  }
+
+  async init() {
+    try {
+      const saved = JSON.parse(await fs.readFile(this.file, 'utf8'));
+      if (!Array.isArray(saved.servers) || !saved.servers.length || saved.servers.length > 32 ||
+          saved.servers[0]?.id !== 'main' || saved.servers.some(row =>
+            !/^(?:main|[a-f0-9]{12})$/.test(row.id) || typeof row.name !== 'string' ||
+            !row.name.trim() || row.name.length > 40) ||
+          new Set(saved.servers.map(row => row.id)).size !== saved.servers.length) {
+        throw new Error('服务器列表格式无效');
+      }
+      this.entries = saved.servers;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    for (const entry of this.entries) {
+      const game = new GameManager(this.folder(entry.id), this.roots);
+      game.managedPids = () => new Set([...this.games.values()].map(item => item.child?.pid).filter(Boolean));
+      await game.init();
+      this.games.set(entry.id, game);
+    }
+    const ports = this.list().filter(row => row.executable).map(row => row.port);
+    if (new Set(ports).size !== ports.length) throw new Error('多个面板服务器配置了同一游戏端口，请检查 data/servers.json');
+  }
+
+  folder(id) { return id === 'main' ? this.dataDir : path.join(this.dataDir, 'servers', id); }
+
+  list() {
+    return this.entries.map(row => {
+      const game = this.games.get(row.id);
+      return { ...row, port: game?.config.port || 7777, executable: game?.config.executable || '',
+        mode: game?.child ? 'managed' : 'stopped' };
+    });
+  }
+
+  get(id = 'main') {
+    const game = this.games.get(id);
+    if (!game) throw new HttpError(404, '找不到所选游戏服务器，请刷新页面');
+    return game;
+  }
+
+  entry(id) {
+    const row = this.entries.find(item => item.id === id);
+    if (!row) throw new HttpError(404, '找不到所选游戏服务器，请刷新页面');
+    return row;
+  }
+
+  validateName(name) {
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 40 || /[\x00-\x1f\x7f]/.test(name)) {
+      throw new HttpError(400, '服务器名称须为 1 到 40 个可显示字符');
+    }
+    return name.trim();
+  }
+
+  assertPort(id, port) {
+    if (this.list().some(row => row.id !== id && row.executable && row.port === port)) {
+      throw new HttpError(409, `游戏端口 ${port} 已被另一台面板服务器使用`);
+    }
+  }
+
+  async save() {
+    await fs.mkdir(this.dataDir, { recursive: true });
+    const temp = `${this.file}.${process.pid}.tmp`;
+    await fs.writeFile(temp, JSON.stringify({ version: 1, servers: this.entries }, null, 2), { mode: 0o600 });
+    try { await fs.rename(temp, this.file); }
+    catch (error) {
+      if (!['EEXIST', 'EPERM'].includes(error.code)) throw error;
+      await fs.copyFile(temp, this.file);
+      await fs.rm(temp, { force: true });
+    }
+  }
+
+  async create({ name, executable, port, playersCommand, consoleEncoding }) {
+    name = this.validateName(name);
+    if (this.entries.length >= 32) throw new HttpError(409, '最多管理 32 台游戏服务器');
+    this.assertPort('', port);
+    const id = crypto.randomBytes(6).toString('hex');
+    const game = new GameManager(this.folder(id), this.roots);
+    game.managedPids = () => new Set([...this.games.values()].map(item => item.child?.pid).filter(Boolean));
+    await game.init();
+    await game.configure(executable, port, playersCommand, consoleEncoding);
+    this.games.set(id, game);
+    this.entries.push({ id, name });
+    try { await this.save(); }
+    catch (error) { this.entries.pop(); this.games.delete(id); throw error; }
+    return { id, name, ...game.config };
+  }
+
+  async configure(id, values) {
+    const game = this.get(id);
+    this.assertPort(id, values.port);
+    return game.configure(values.executable, values.port, values.playersCommand, values.consoleEncoding);
+  }
+
+  async rename(id, name) {
+    const entry = this.entry(id);
+    const previous = entry.name;
+    entry.name = this.validateName(name);
+    try { await this.save(); }
+    catch (error) { entry.name = previous; throw error; }
+    return { ...entry };
+  }
+
+  async remove(id) {
+    if (id === 'main') throw new HttpError(409, '不能删除默认服务器');
+    const game = this.get(id);
+    if (game.child) throw new HttpError(409, '请先关闭这台游戏服务器');
+    if ((await game.externalProcesses()).length) throw new HttpError(409, '检测到这台游戏服务器仍在原窗口运行');
+    const entry = this.entry(id);
+    this.entries = this.entries.filter(row => row.id !== id);
+    this.games.delete(id);
+    try { await this.save(); }
+    catch (error) { this.entries.push(entry); this.games.set(id, game); throw error; }
+    // Keep files and player history on disk so an accidental removal can be recovered.
+    return { ok: true };
+  }
+}
+
+module.exports = { GameManager, ServerRegistry, ConsoleLineDecoder, encodeQqConsoleCommand };

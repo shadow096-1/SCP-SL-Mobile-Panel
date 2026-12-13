@@ -7,9 +7,15 @@ let original = '';
 let revision = '';
 let toastTimer;
 let editorMode = 'structured';
+window.panelServerId = localStorage.getItem('scp-panel-server') || 'main';
+window.panelServerUrl = url => {
+  const parsed = new URL(url, window.location.origin);
+  if (parsed.pathname.startsWith('/api/')) parsed.searchParams.set('server', window.panelServerId);
+  return parsed.pathname + parsed.search;
+};
 
 async function api(url, options = {}) {
-  const response = await fetch(url, {
+  const response = await fetch(window.panelServerUrl(url), {
     credentials: 'same-origin',
     headers: options.body ? { 'Content-Type': 'application/json' } : {},
     ...options,
@@ -24,6 +30,18 @@ async function api(url, options = {}) {
   return data;
 }
 window.panelApi = api;
+window.panelCanSwitchServer = () => !isDirty() || confirm('当前配置有未保存的修改。确定切换服务器并放弃修改吗？');
+window.panelResetServer = async () => {
+  current = null;
+  files = [];
+  original = '';
+  revision = '';
+  $('editor').value = '';
+  $('empty').hidden = false;
+  $('editor-panel').hidden = true;
+  renderFiles();
+  await refreshFiles();
+};
 window.panelUser = null;
 window.panelCan = permission => {
   const user = window.panelUser;
@@ -214,7 +232,9 @@ function renderFiles() {
 
 async function refreshFiles() {
   if (!window.panelCan('config.read')) return;
+  const serverId = window.panelServerId;
   const result = await api('/api/files');
+  if (serverId !== window.panelServerId) return;
   files = result.files;
   renderFiles();
 }
@@ -223,7 +243,9 @@ async function openFile(file) {
   if (current?.id === file.id) return;
   if (isDirty() && !confirm('当前修改尚未保存，确定放弃吗？')) return;
   try {
+    const serverId = window.panelServerId;
     const data = await api(`/api/file?id=${encodeURIComponent(file.id)}`);
+    if (serverId !== window.panelServerId) return;
     current = file;
     original = data.content;
     revision = data.revision;
@@ -232,7 +254,7 @@ async function openFile(file) {
     $('group-label').textContent = file.group;
     $('file-name').textContent = file.name;
     $('file-hint').textContent = `${file.group} 配置 · 下载的是服务器上已保存的原文件`;
-    $('download').href = `/api/file/download?id=${encodeURIComponent(file.id)}`;
+    $('download').href = window.panelServerUrl(`/api/file/download?id=${encodeURIComponent(file.id)}`);
     $('download').download = file.name.split('/').at(-1);
     $('empty').hidden = true;
     $('editor-panel').hidden = false;
@@ -322,6 +344,7 @@ $('login-form').addEventListener('submit', async event => {
   try {
     const result = await api('/api/login', { method: 'POST', body: JSON.stringify({ username: $('username').value.trim(), password: $('password').value }) });
     showApp(result.user);
+    await window.panelServersReady;
     await refreshFiles();
   } catch (error) { $('login-error').textContent = error.message; }
 });
@@ -341,4 +364,4 @@ $('close-backups').addEventListener('click', () => $('backup-dialog').close());
 document.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); save(); } });
 window.addEventListener('beforeunload', event => { if (isDirty()) { event.preventDefault(); event.returnValue = ''; } });
 
-api('/api/session').then(async state => { if (state.authenticated) { showApp(state.user); await refreshFiles(); } else showLogin(); }).catch(error => { showLogin(); toast(error.message, true); });
+api('/api/session').then(async state => { if (state.authenticated) { showApp(state.user); await window.panelServersReady; await refreshFiles(); } else showLogin(); }).catch(error => { showLogin(); toast(error.message, true); });

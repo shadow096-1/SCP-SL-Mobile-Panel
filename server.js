@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const storage = require('./storage');
 const plugins = require('./plugins');
 const updater = require('./updater');
-const { GameManager } = require('./game');
+const { ServerRegistry } = require('./game');
 const { AccountStore, PERMISSIONS, publicUser } = storage;
 const { AuditStore } = storage;
 const panelVersion = require('./package.json').version;
@@ -42,6 +42,30 @@ async function serializeAction(key, action) {
 function serializeWrite(id, action) {
   storage.parseId(id);
   return serializeAction(`file:${id}`, action);
+}
+
+function requireFileScope(id, port) {
+  const parsed = storage.parseId(id);
+  if ((parsed.kind === 'game' || parsed.kind === 'badge') && Number(parsed.port) !== port) {
+    throw new storage.HttpError(403, '所选服务器无法访问其他游戏端口的配置');
+  }
+  if (parsed.kind === 'labapi' && /^\d{1,5}$/.test(parsed.parts[0]) && Number(parsed.parts[0]) !== port) {
+    throw new storage.HttpError(403, '所选服务器无法访问其他游戏端口的 LabAPI 配置');
+  }
+  if (parsed.kind === 'exiled') {
+    const scopedPort = /^(\d{1,5})[-_]/.exec(parsed.parts[0])?.[1] ||
+      (/^\d{1,5}$/.test(parsed.parts[0]) ? parsed.parts[0] : null);
+    if (scopedPort && Number(scopedPort) !== port) {
+      throw new storage.HttpError(403, '所选服务器无法访问其他游戏端口的 EXILED 配置');
+    }
+  }
+}
+
+function scopedFiles(files, port) {
+  return files.filter(row => {
+    try { requireFileScope(row.id, port); return true; }
+    catch (error) { if (error.status === 403) return false; throw error; }
+  });
 }
 
 function send(res, status, body, type = 'application/json; charset=utf-8', extraHeaders = {}) {
@@ -171,6 +195,9 @@ const AUDIT_ACTIONS = Object.freeze({
   'POST /api/plugins/toggle': '更改插件状态',
   'POST /api/plugins/description': '修改插件作用说明',
   'POST /api/plugins/delete': '删除插件',
+  'POST /api/servers': '添加游戏服务器',
+  'POST /api/servers/rename': '重命名游戏服务器',
+  'POST /api/servers/delete': '移除游戏服务器',
   'GET /api/file': '查看配置文件',
   'GET /api/file/download': '下载配置文件',
   'GET /api/plugins/download': '下载插件',
@@ -210,8 +237,8 @@ async function start() {
   await accounts.init(settingsFile);
   const audit = new AuditStore(dataDir);
   const roots = storage.rootsFromEnvironment();
-  const game = new GameManager(dataDir, roots);
-  await game.init();
+  const registry = new ServerRegistry(dataDir, roots);
+  await registry.init();
   const gameAdminStores = new Map();
   async function gameAdminStore(port) {
     if (!gameAdminStores.has(port)) {
@@ -270,6 +297,32 @@ async function start() {
         setSessionCookie(req, res, '', 0);
         return send(res, 200, { ok: true });
       }
+      if (req.method === 'GET' && url.pathname === '/api/servers') {
+        return send(res, 200, { servers: registry.list().map(row => user.owner ? row :
+          { id: row.id, name: row.name, port: row.port, mode: row.mode }) });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/servers') {
+        requireOwner();
+        const body = await bodyJson(req);
+        res.auditContext.target = `${body.name || ''} · ${body.port || ''}`;
+        return send(res, 200, await serializeAction('servers', () => registry.create(body)));
+      }
+      if (req.method === 'POST' && url.pathname === '/api/servers/rename') {
+        requireOwner();
+        const body = await bodyJson(req);
+        res.auditContext.target = `${body.id || ''} · ${body.name || ''}`;
+        return send(res, 200, await serializeAction('servers', () => registry.rename(body.id, body.name)));
+      }
+      if (req.method === 'POST' && url.pathname === '/api/servers/delete') {
+        requireOwner();
+        const body = await bodyJson(req);
+        res.auditContext.target = String(body.id || '');
+        return send(res, 200, await serializeAction('servers', () => registry.remove(body.id)));
+      }
+      const serverId = url.searchParams.get('server') || 'main';
+      const game = registry.get(serverId);
+      const serverDataDir = game.dataDir;
+      if (res.auditContext) res.auditContext.server = registry.entry(serverId).name;
       if (req.method === 'GET' && url.pathname === '/api/accounts/permissions') { requireOwner(); return send(res, 200, { permissions: PERMISSIONS }); }
       if (req.method === 'GET' && url.pathname === '/api/accounts') { requireOwner(); return send(res, 200, { users: accounts.list() }); }
       if (req.method === 'GET' && url.pathname === '/api/audit') {
@@ -304,28 +357,31 @@ async function start() {
         setSessionCookie(req, res, '', 0);
         return send(res, 200, { ok: true });
       }
-      if (req.method === 'GET' && url.pathname === '/api/files') { requirePermission('config.read'); return send(res, 200, { files: await storage.listFiles(roots) }); }
-      if (req.method === 'GET' && url.pathname === '/api/file') { requirePermission('config.read'); return send(res, 200, await storage.readFile(roots, url.searchParams.get('id'))); }
+      if (req.method === 'GET' && url.pathname === '/api/files') { requirePermission('config.read'); return send(res, 200, { files: scopedFiles(await storage.listFiles(roots), game.config.port) }); }
+      if (req.method === 'GET' && url.pathname === '/api/file') { requirePermission('config.read'); requireFileScope(url.searchParams.get('id'), game.config.port); return send(res, 200, await storage.readFile(roots, url.searchParams.get('id'))); }
       if (req.method === 'GET' && url.pathname === '/api/file/download') {
         requirePermission('config.read');
+        requireFileScope(url.searchParams.get('id'), game.config.port);
         const file = await storage.downloadFile(roots, url.searchParams.get('id'));
         return send(res, 200, file.bytes, 'application/octet-stream', {
           'Content-Disposition': `attachment; filename="${file.name}"`,
           'Content-Length': file.bytes.length,
         });
       }
-      if (req.method === 'GET' && url.pathname === '/api/backups') { requirePermission('config.read'); return send(res, 200, { backups: await storage.listBackups(dataDir, url.searchParams.get('id')) }); }
+      if (req.method === 'GET' && url.pathname === '/api/backups') { requirePermission('config.read'); requireFileScope(url.searchParams.get('id'), game.config.port); return send(res, 200, { backups: await storage.listBackups(serverDataDir, url.searchParams.get('id')) }); }
       if (req.method === 'POST' && url.pathname === '/api/file') {
         requirePermission('config.write');
         const body = await bodyJson(req);
+        requireFileScope(body.id, game.config.port);
         res.auditContext.target = String(body.id || '');
-        return send(res, 200, await serializeWrite(body.id, () => storage.saveFile(roots, dataDir, body.id, body.content, body.revision)));
+        return send(res, 200, await serializeWrite(body.id, () => storage.saveFile(roots, serverDataDir, body.id, body.content, body.revision)));
       }
       if (req.method === 'POST' && url.pathname === '/api/restore') {
         requirePermission('config.write');
         const body = await bodyJson(req);
+        requireFileScope(body.id, game.config.port);
         res.auditContext.target = String(body.id || '');
-        return send(res, 200, await serializeWrite(body.id, () => storage.restoreBackup(roots, dataDir, body.id, body.name, body.revision)));
+        return send(res, 200, await serializeWrite(body.id, () => storage.restoreBackup(roots, serverDataDir, body.id, body.name, body.revision)));
       }
       if (req.method === 'GET' && url.pathname === '/api/game/status') { requirePermission('server.view'); return send(res, 200, await game.status()); }
       if (req.method === 'GET' && url.pathname === '/api/game/logs') {
@@ -346,7 +402,7 @@ async function start() {
       if (req.method === 'POST' && url.pathname === '/api/game/config') {
         requirePermission('server.control');
         const body = await bodyJson(req);
-        return send(res, 200, await game.configure(body.executable, body.port, body.playersCommand, body.consoleEncoding));
+        return send(res, 200, await serializeAction('servers', () => registry.configure(serverId, body)));
       }
       if (req.method === 'POST' && url.pathname === '/api/game/idle-restart') {
         requirePermission('server.control');
@@ -398,7 +454,7 @@ async function start() {
         }
         if ((await game.externalProcesses()).length) throw new storage.HttpError(409, '原窗口运行中；请先从面板接管游戏服务，才能安排回合结束后自动生效');
         const id = `labapi:${game.config.port}/PlayerLevels/players.txt`;
-        const result = await serializeWrite(id, () => storage.setPlayerLevel(roots, dataDir, game.config.port,
+        const result = await serializeWrite(id, () => storage.setPlayerLevel(roots, serverDataDir, game.config.port,
           body.steam64, body.level, body.revision));
         await game.playerStore.edit(body.steam64, { level: body.level });
         return send(res, 200, result);
@@ -420,7 +476,7 @@ async function start() {
         }
         if ((await game.externalProcesses()).length) throw new storage.HttpError(409, '原窗口运行中；请先从面板接管游戏服务，才能安排回合结束后自动生效');
         const id = `badge:${game.config.port}:configs.yml`;
-        const result = await serializeWrite(id, () => storage.setPlayerBadge(roots, dataDir, game.config.port,
+        const result = await serializeWrite(id, () => storage.setPlayerBadge(roots, serverDataDir, game.config.port,
           body.steam64, body.name, body.color, body.revision));
         await game.playerStore.setPluginBadge(body.steam64, result.name, result.color);
         return send(res, 200, { ...result, restartRequired: true });
@@ -434,15 +490,15 @@ async function start() {
         const body = await bodyJson(req);
         res.auditContext.target = `${auditPlayer(game, body.steam64)} · 管理员组 ${body.group || '普通玩家'}`;
         const id = `game:${game.config.port}:config_remoteadmin.txt`;
-        const result = await serializeWrite(id, () => storage.setRemoteAdmin(roots, dataDir, game.config.port,
+        const result = await serializeWrite(id, () => storage.setRemoteAdmin(roots, serverDataDir, game.config.port,
           body.steam64, body.group, body.revision));
         return send(res, 200, result);
       }
-      if (req.method === 'GET' && url.pathname === '/api/panel/version') { requireOwner(); return send(res, 200, { version: panelVersion }); }
+      if (req.method === 'GET' && url.pathname === '/api/panel/version') { requireOwner(); return send(res, 200, { version: panelVersion, runningServers: registry.list().filter(row => row.mode === 'managed').length }); }
       if (req.method === 'POST' && url.pathname === '/api/panel/update') {
         requireOwner();
         if (updating) throw new storage.HttpError(409, '面板正在更新');
-        if (game.child) throw new storage.HttpError(409, '请先关闭由面板启动的游戏服务器，再更新面板');
+        if (registry.list().some(row => row.mode === 'managed')) throw new storage.HttpError(409, '请先关闭全部由面板启动的游戏服务器，再更新面板');
         updating = true;
         try {
           const bytes = await bodyBinary(req, updater.MAX_UPDATE_BYTES, '更新包', '.zip');
@@ -453,7 +509,7 @@ async function start() {
           return;
         } catch (error) { updating = false; throw error; }
       }
-      if (req.method === 'GET' && url.pathname === '/api/plugins') { requirePermission('plugins.read'); return send(res, 200, { plugins: await plugins.list(roots, game.config.port, dataDir) }); }
+      if (req.method === 'GET' && url.pathname === '/api/plugins') { requirePermission('plugins.read'); return send(res, 200, { plugins: await plugins.list(roots, game.config.port, serverDataDir) }); }
       if (req.method === 'GET' && url.pathname === '/api/plugins/download') {
         requirePermission('plugins.read');
         const kind = url.searchParams.get('kind');
@@ -476,7 +532,7 @@ async function start() {
         const bytes = await bodyBinary(req, plugins.MAX_PLUGIN_BYTES);
         const replace = url.searchParams.get('replace') === 'true';
         res.auditContext.target = `${kind} / ${name}${replace ? ' · 替换旧插件' : ''}`;
-        return send(res, 200, await serializeAction(`plugin:${kind}:${name}`, () => plugins.upload(roots, dataDir, game.config.port, kind, name, bytes, replace)));
+        return send(res, 200, await serializeAction(`plugin:${kind}:${game.config.port}:${name}`, () => plugins.upload(roots, serverDataDir, game.config.port, kind, name, bytes, replace)));
       }
       if (req.method === 'POST' && url.pathname === '/api/plugins/toggle') {
         requirePermission('plugins.manage');
@@ -484,7 +540,7 @@ async function start() {
         res.auditContext.target = `${body.kind || ''} / ${body.name || ''} · ${body.enabled ? '启用' : '停用'}`;
         plugins.pluginRoot(roots, body.kind, game.config.port);
         plugins.validateName(body.name);
-        return send(res, 200, await serializeAction(`plugin:${body.kind}:${body.name}`, () => plugins.setEnabled(roots, game.config.port, body.kind, body.name, body.enabled)));
+        return send(res, 200, await serializeAction(`plugin:${body.kind}:${game.config.port}:${body.name}`, () => plugins.setEnabled(roots, game.config.port, body.kind, body.name, body.enabled)));
       }
       if (req.method === 'POST' && url.pathname === '/api/plugins/description') {
         requirePermission('plugins.manage');
@@ -492,7 +548,7 @@ async function start() {
         res.auditContext.target = `${body.kind || ''} / ${body.name || ''}`;
         plugins.pluginRoot(roots, body.kind, game.config.port);
         plugins.validateName(body.name);
-        return send(res, 200, await serializeAction(`plugin:${body.kind}:${body.name}`, () => plugins.setDescription(roots, dataDir, game.config.port, body.kind, body.name, body.description)));
+        return send(res, 200, await serializeAction(`plugin:${body.kind}:${game.config.port}:${body.name}`, () => plugins.setDescription(roots, serverDataDir, game.config.port, body.kind, body.name, body.description)));
       }
       if (req.method === 'POST' && url.pathname === '/api/plugins/delete') {
         requirePermission('plugins.manage');
@@ -500,7 +556,7 @@ async function start() {
         res.auditContext.target = `${body.kind || ''} / ${body.name || ''}`;
         plugins.pluginRoot(roots, body.kind, game.config.port);
         plugins.validateName(body.name);
-        return send(res, 200, await serializeAction(`plugin:${body.kind}:${body.name}`, () => plugins.remove(roots, dataDir, game.config.port, body.kind, body.name, body.enabled)));
+        return send(res, 200, await serializeAction(`plugin:${body.kind}:${game.config.port}:${body.name}`, () => plugins.remove(roots, serverDataDir, game.config.port, body.kind, body.name, body.enabled)));
       }
       return fail(res, 404, '页面不存在');
     } catch (error) {

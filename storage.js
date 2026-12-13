@@ -557,6 +557,7 @@ class AuditStore {
       actorId: String(event.actorId || '').slice(0, 64),
       ip: String(event.ip || 'unknown').slice(0, 64),
       action: String(event.action || '').slice(0, 80),
+      server: String(event.server || '').slice(0, 40),
       target: String(event.target || '').slice(0, 240),
       status: Number(event.status) || 500,
       result: Number(event.status) < 400 ? '成功' : '失败',
@@ -587,7 +588,7 @@ class AuditStore {
       for (let index = lines.length - 1; index >= 0; index--) {
         let entry;
         try { entry = JSON.parse(lines[index]); } catch { continue; }
-        if (search && !`${entry.username} ${entry.ip} ${entry.action} ${entry.target} ${entry.result}`.toLowerCase().includes(search)) continue;
+        if (search && !`${entry.username} ${entry.ip} ${entry.server || ''} ${entry.action} ${entry.target} ${entry.result}`.toLowerCase().includes(search)) continue;
         if (skipped < offset) { skipped++; continue; }
         entries.push(entry);
         if (entries.length > limit) return { entries: entries.slice(0, limit), nextOffset: offset + limit, hasMore: true, error: this.lastError };

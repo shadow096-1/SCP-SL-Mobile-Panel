@@ -31,7 +31,7 @@
   <div id="app" class="app-shell" hidden>
     <header class="topbar">
       <div class="brand"><span class="brand-icon small">S</span><div><strong>SCP:SL</strong><small>手机管理面板</small></div></div>
-      <div class="top-actions"><span class="status"><i></i> 已连接</span><button id="logout" class="subtle" type="button">退出</button></div>
+      <div class="top-actions"><label class="server-switch">当前游戏服 <select id="server-select" aria-label="选择游戏服务器"></select></label><span class="status"><i></i> 已连接</span><button id="logout" class="subtle" type="button">退出</button></div>
     </header>
     <nav class="page-tabs" aria-label="面板功能">
       <button class="page-tab active" type="button" data-view="dashboard">总控制</button>
@@ -44,6 +44,7 @@
     </nav>
     <main id="dashboard-view" class="control-page">
       <div class="page-heading"><div><p class="eyebrow">SERVER OVERVIEW</p><h1>服务器状态</h1></div><button id="game-refresh" class="secondary" type="button">刷新</button></div>
+      <section class="control-card" id="server-list-card" hidden><div class="card-heading"><h2>管理游戏服务器</h2><p>在这台 Windows 电脑上添加多个 SCP:SL 实例。每台实例使用独立的 LocalAdmin 路径和游戏端口；切换后显示各自的进程、玩家、配置和插件。</p></div><div id="server-list" class="server-list"></div><details class="advanced-setting"><summary>添加游戏服务器</summary><form id="server-create-form" class="form-grid"><label>服务器名称<input id="server-new-name" type="text" maxlength="40" placeholder="例如 15.0 测试服" required></label><label>LocalAdmin.exe 完整路径<input id="server-new-executable" type="text" placeholder="例如 D:\\SCPSL-15-Test\\LocalAdmin.exe" required></label><label>游戏端口<input id="server-new-port" type="number" min="1" max="65535" value="7778" required></label><button class="primary" type="submit">添加服务器</button></form></details><p class="muted small-text">同一端口不能重复使用。全局插件和不带端口的配置仍由同一 Windows 账户共享；测试服需要独立安装目录。</p></section>
       <div class="metric-grid">
         <article class="metric-card"><span>游戏服务</span><strong id="game-state">读取中…</strong><small id="game-detail">正在检查 LocalAdmin</small></article>
         <article class="metric-card"><span>Windows CPU</span><strong id="machine-cpu">—</strong><small>整台服务器的使用率</small></article>

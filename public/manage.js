@@ -19,6 +19,7 @@ let remoteAdminRevision = '';
 let levelRevision = '';
 let badgeRevision = '';
 let gameMode = 'unknown';
+let serverRows = [];
 const badgeColorNames = { pink: '粉色', red: '红色', brown: '棕色', silver: '银色', light_green: '浅绿',
   crimson: '绯红', cyan: '青色', aqua: '水蓝', deep_pink: '深粉', tomato: '番茄红', yellow: '黄色',
   magenta: '品红', blue_green: '蓝绿', orange: '橙色', lime: '黄绿', green: '绿色', emerald: '祖母绿',
@@ -26,6 +27,95 @@ const badgeColorNames = { pink: '粉色', red: '红色', brown: '棕色', silver
 
 byId('players-content').append(byId('online-card'), byId('player-records-card'), byId('player-editor-card'));
 byId('game-admin-content').append(byId('game-admin-card'));
+
+async function refreshServers() {
+  if (byId('app').hidden) return;
+  try {
+    const result = await panelApi('/api/servers');
+    serverRows = result.servers;
+    const picker = byId('server-select');
+    picker.replaceChildren();
+    for (const row of serverRows) {
+      const option = document.createElement('option');
+      option.value = row.id;
+      option.textContent = `${row.name} · ${row.port}`;
+      picker.append(option);
+    }
+    if (!serverRows.some(row => row.id === window.panelServerId)) {
+      window.panelServerId = 'main';
+      localStorage.setItem('scp-panel-server', 'main');
+    }
+    picker.value = window.panelServerId;
+    renderServers();
+  } catch (error) { panelToast(`读取服务器列表失败：${error.message}`, true); }
+}
+
+function renderServers() {
+  const list = byId('server-list');
+  list.replaceChildren();
+  for (const row of serverRows) {
+    const item = document.createElement('div');
+    item.className = 'server-row';
+    const info = document.createElement('span');
+    info.textContent = `${row.name} · 端口 ${row.port}${row.mode === 'managed' ? ' · 运行中' : ''}`;
+    const select = document.createElement('button');
+    select.type = 'button';
+    select.className = 'secondary';
+    select.textContent = row.id === window.panelServerId ? '当前服务器' : '切换';
+    select.disabled = row.id === window.panelServerId;
+    select.addEventListener('click', () => switchServer(row.id));
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'secondary';
+    rename.textContent = '改名';
+    rename.addEventListener('click', async () => {
+      const name = prompt('输入新的服务器名称', row.name);
+      if (name === null || name.trim() === row.name) return;
+      try { await panelApi('/api/servers/rename', { method: 'POST', body: JSON.stringify({ id: row.id, name }) }); await refreshServers(); }
+      catch (error) { panelToast(error.message, true); }
+    });
+    item.append(info, select, rename);
+    if (row.id !== 'main') {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'secondary';
+      remove.textContent = '移除';
+      remove.addEventListener('click', async () => {
+        if (!confirm(`从面板移除“${row.name}”？游戏安装和历史记录会保留在磁盘上。`)) return;
+        if (window.panelServerId === row.id && !window.panelCanSwitchServer()) return;
+        try {
+          await panelApi('/api/servers/delete', { method: 'POST', body: JSON.stringify({ id: row.id }) });
+          if (window.panelServerId === row.id) await switchServer('main', true);
+          await refreshServers();
+        } catch (error) { panelToast(error.message, true); }
+      });
+      item.append(remove);
+    }
+    list.append(item);
+  }
+}
+
+async function switchServer(id, force = false) {
+  if (id === window.panelServerId) return;
+  if (!force && !window.panelCanSwitchServer()) { byId('server-select').value = window.panelServerId; return; }
+  window.panelServerId = id;
+  localStorage.setItem('scp-panel-server', id);
+  configLoaded = false;
+  selectedPlayerId = '';
+  selectedPlayer = null;
+  levelRevision = '';
+  badgeRevision = '';
+  gameMode = 'unknown';
+  byId('player-editor-card').hidden = true;
+  byId('game-logs').textContent = '正在加载…';
+  byId('online-player-list').replaceChildren();
+  byId('known-player-list').replaceChildren();
+  byId('server-select').value = id;
+  renderServers();
+  try { await window.panelResetServer(); }
+  catch (error) { panelToast(error.message, true); }
+  chooseView(activeView);
+}
 
 async function selectPlayer(player) {
   selectedPlayerId = player.steam64;
@@ -182,14 +272,17 @@ function renderPlayerRows(target, players, emptyText, showDate = false) {
 async function refreshPlayerRecords() {
   if (byId('app').hidden || activeView !== 'players') return;
   if (!window.panelCan('players.online')) return;
+  const serverId = window.panelServerId;
   try {
     const status = await panelApi('/api/game/status');
+    if (serverId !== window.panelServerId) return;
     gameMode = status.mode;
     byId('game-players').disabled = gameMode !== 'managed';
     byId('player-level-save').disabled = gameMode === 'external' || !levelRevision || !window.panelCan('players.manage');
     byId('player-badge-save').disabled = gameMode === 'external' || !badgeRevision || !window.panelCan('players.manage');
     const q = byId('player-search').value.trim();
     const result = await panelApi(`/api/players?q=${encodeURIComponent(q)}`);
+    if (serverId !== window.panelServerId) return;
     byId('online-count').textContent = result.online.length;
     byId('known-count').textContent = result.totalKnown;
     const eventTime = result.lastEventAt ? new Date(result.lastEventAt).toLocaleTimeString('zh-CN') : '';
@@ -200,7 +293,7 @@ async function refreshPlayerRecords() {
     renderPlayerRows('known-player-list', result.known, q ? '没有匹配的玩家。' : '尚无记录。', true);
     const latest = [...result.online, ...result.known].find(player => player.steam64 === selectedPlayerId);
     if (latest) { selectedPlayer = latest; byId('player-editor-name').textContent = latest.name; }
-  } catch (error) { byId('players-monitor-status').textContent = `读取玩家失败：${error.message}`; }
+  } catch (error) { if (serverId === window.panelServerId) byId('players-monitor-status').textContent = `读取玩家失败：${error.message}`; }
 }
 
 function viewAllowed(view) {
@@ -233,8 +326,10 @@ function bytesText(bytes) {
 async function refreshGame() {
   if (byId('app').hidden || activeView !== 'dashboard') return;
   if (!window.panelCan('server.view')) return;
+  const serverId = window.panelServerId;
   try {
     const result = await panelApi('/api/game/status');
+    if (serverId !== window.panelServerId) return;
     const mode = result.mode;
     gameMode = mode;
     byId('game-state').textContent = mode === 'managed' ? (result.ready ? '运行中' : '启动中') : mode === 'external' ? '原窗口运行中' : '已停止';
@@ -276,13 +371,16 @@ async function refreshGame() {
     hint.textContent = result.discoveryError || '原 LocalAdmin.exe 仍在运行。请在原窗口输入 exit 正常关闭，再从此面板启动。';
     if (window.panelCan('players.records')) {
       const logs = await panelApi('/api/game/logs?after=0');
+      if (serverId !== window.panelServerId) return;
       byId('game-logs').textContent = logs.lines.length ? logs.lines.slice(-80).map(item => item.text).join('\n') : '暂无记录。';
     }
     if (window.panelUser?.owner) {
       const panel = await panelApi('/api/panel/version');
       byId('panel-version').textContent = `v${panel.version}`;
+      byId('panel-update').disabled = panel.runningServers > 0;
     }
   } catch (error) {
+    if (serverId !== window.panelServerId) return;
     byId('game-state').textContent = '读取失败';
     byId('game-detail').textContent = error.message;
   }
@@ -299,8 +397,10 @@ const labels = {
 async function refreshPlugins() {
   if (byId('app').hidden || activeView !== 'plugins') return;
   if (!window.panelCan('plugins.read')) return;
+  const serverId = window.panelServerId;
   try {
     const data = await panelApi('/api/plugins');
+    if (serverId !== window.panelServerId) return;
     pluginRows = data.plugins;
     const list = byId('plugin-list');
     list.replaceChildren();
@@ -331,7 +431,7 @@ async function refreshPlugins() {
       const download = document.createElement('a');
       download.className = 'secondary';
       download.textContent = '下载 DLL';
-      download.href = `/api/plugins/download?kind=${encodeURIComponent(plugin.kind)}&name=${encodeURIComponent(plugin.name)}&enabled=${plugin.enabled}`;
+      download.href = window.panelServerUrl(`/api/plugins/download?kind=${encodeURIComponent(plugin.kind)}&name=${encodeURIComponent(plugin.name)}&enabled=${plugin.enabled}`);
       download.download = plugin.name;
       download.title = '下载服务器上的插件原文件';
       const button = document.createElement('button');
@@ -468,10 +568,11 @@ async function refreshAccounts() {
 async function refreshGameAdminLogs() {
   if (!window.panelUser?.owner || activeView !== 'game_admin' || gameAdminLoading) return;
   gameAdminLoading = true;
+  const serverId = window.panelServerId;
   try {
     const query = byId('game-admin-search').value.trim();
     const result = await panelApi(`/api/game/admin-logs?limit=100&q=${encodeURIComponent(query)}`);
-    if (query !== byId('game-admin-search').value.trim() || activeView !== 'game_admin') return;
+    if (serverId !== window.panelServerId || query !== byId('game-admin-search').value.trim() || activeView !== 'game_admin') return;
     const list = byId('game-admin-list');
     list.replaceChildren();
     byId('game-admin-note').textContent = result.error || (result.entries.length
@@ -493,7 +594,7 @@ async function refreshGameAdminLogs() {
       row.append(details, source);
       list.append(row);
     }
-  } catch (error) { byId('game-admin-note').textContent = `读取游戏日志失败：${error.message}`; }
+  } catch (error) { if (serverId === window.panelServerId) byId('game-admin-note').textContent = `读取游戏日志失败：${error.message}`; }
   finally { gameAdminLoading = false; }
 }
 
@@ -516,7 +617,7 @@ async function refreshAudit(reset = true) {
       title.textContent = `${entry.action} · ${entry.result}`;
       title.classList.toggle('audit-failed', entry.result !== '成功');
       const details = document.createElement('small');
-      details.textContent = `${new Date(entry.time).toLocaleString('zh-CN')} · ${entry.username} · ${entry.ip} · HTTP ${entry.status}`;
+      details.textContent = `${new Date(entry.time).toLocaleString('zh-CN')} · ${entry.username} · ${entry.ip}${entry.server ? ` · ${entry.server}` : ''} · HTTP ${entry.status}`;
       row.append(title, details);
       if (entry.target) {
         const target = document.createElement('small');
@@ -550,6 +651,7 @@ function applyAccess() {
     tab.hidden = !viewAllowed(tab.dataset.view);
   }
   byId('game-control-card').hidden = !can('server.control');
+  byId('server-list-card').hidden = !window.panelUser?.owner;
   byId('online-card').hidden = !can('players.online');
   byId('console-card').hidden = !(can('players.records') || can('server.console'));
   byId('console-command-form').hidden = !can('server.console');
@@ -568,6 +670,23 @@ function applyAccess() {
 }
 
 for (const tab of document.querySelectorAll('.page-tab')) tab.addEventListener('click', () => chooseView(tab.dataset.view));
+byId('server-select').addEventListener('change', event => switchServer(event.target.value));
+byId('server-create-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button');
+  button.disabled = true;
+  try {
+    const result = await panelApi('/api/servers', { method: 'POST', body: JSON.stringify({
+      name: byId('server-new-name').value.trim(), executable: byId('server-new-executable').value.trim(),
+      port: Number(byId('server-new-port').value), playersCommand: 'players', consoleEncoding: 'auto',
+    }) });
+    panelToast('游戏服务器已添加');
+    byId('server-create-form').reset();
+    await refreshServers();
+    await switchServer(result.id);
+  } catch (error) { panelToast(error.message, true); }
+  finally { button.disabled = false; }
+});
 byId('game-refresh').addEventListener('click', refreshGame);
 byId('players-refresh').addEventListener('click', refreshPlayerRecords);
 byId('plugins-refresh').addEventListener('click', refreshPlugins);
@@ -783,6 +902,7 @@ byId('plugin-upload-form').addEventListener('submit', async event => {
 
 window.addEventListener('panel-login', () => {
   applyAccess();
+  window.panelServersReady = refreshServers();
 });
 setInterval(() => {
   if (byId('app').hidden) return;
