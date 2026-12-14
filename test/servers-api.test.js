@@ -64,6 +64,10 @@ test('server selection isolates game config files and requires owner to add serv
     assert.equal(created.status, 200);
     const id = (await created.json()).id;
     assert.ok(/^[a-f0-9]{12}$/.test(id));
+    const mainStatus = await (await call('/api/game/status?server=main')).json();
+    const testStatus = await (await call(`/api/game/status?server=${id}`)).json();
+    assert.equal(mainStatus.config.port, 7777);
+    assert.equal(testStatus.config.port, 7778);
     const listing = await (await call(`/api/files?server=${id}`)).json();
     assert.equal(listing.files.some(file => file.id === 'game:7778:config_gameplay.txt'), true);
     assert.equal(listing.files.some(file => file.id === 'game:7777:config_gameplay.txt'), false);

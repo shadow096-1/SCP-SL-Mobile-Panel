@@ -65,7 +65,10 @@ function renderServers() {
     const item = document.createElement('div');
     item.className = 'server-row';
     const info = document.createElement('span');
-    info.textContent = `${row.name} · 端口 ${row.port}${row.mode === 'managed' ? ' · 运行中' : ''}`;
+    const sharedInstall = row.executable && serverRows.some(other => other.id !== row.id && other.executable &&
+      other.executable.toLowerCase() === row.executable.toLowerCase());
+    info.textContent = `${row.name} · 端口 ${row.port}${row.mode === 'managed' ? ' · 运行中' : ''}` +
+      (sharedInstall ? ' · 与另一台共用游戏安装目录' : '');
     const select = document.createElement('button');
     select.type = 'button';
     select.className = 'secondary';
@@ -105,6 +108,8 @@ function renderServers() {
 
 async function switchServer(id, force = false) {
   if (id === window.panelServerId) return;
+  const target = serverRows.find(row => row.id === id);
+  if (!target) { panelToast('找不到要切换的游戏服务器，请刷新页面', true); await refreshServers(); return; }
   if (!force && !window.panelCanSwitchServer()) { byId('server-select').value = window.panelServerId; return; }
   window.panelServerId = id;
   localStorage.setItem('scp-panel-server', id);
@@ -119,10 +124,14 @@ async function switchServer(id, force = false) {
   byId('online-player-list').replaceChildren();
   byId('known-player-list').replaceChildren();
   byId('server-select').value = id;
+  byId('game-port').value = target.port;
+  byId('game-executable').value = target.executable || '';
+  byId('game-state').textContent = '读取中…';
+  byId('game-detail').textContent = `正在读取 ${target.name} 的状态`;
   renderServers();
-  try { await window.panelResetServer(); }
-  catch (error) { panelToast(error.message, true); }
+  const reset = window.panelResetServer().catch(error => panelToast(error.message, true));
   chooseView(activeView);
+  await reset;
 }
 
 async function selectPlayer(player) {
