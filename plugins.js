@@ -209,9 +209,14 @@ async function download(roots, port, kind, name, enabled) {
   const full = target(roots, kind, port, name, enabled);
   const info = await safeFile(full);
   if (info.size > MAX_DOWNLOAD_BYTES) throw new HttpError(413, '插件超过 128 MB，无法通过面板下载');
-  const bytes = await fs.readFile(full);
-  if (bytes.length > MAX_DOWNLOAD_BYTES) throw new HttpError(413, '插件超过 128 MB，无法通过面板下载');
-  return { name, bytes };
+  // 边读边发，不把整个文件装进内存。先打开文件，打开失败时仍能返回正常错误。
+  const handle = await fs.open(full, 'r');
+  try {
+    const { size } = await handle.stat();
+    if (size > MAX_DOWNLOAD_BYTES) throw new HttpError(413, '插件超过 128 MB，无法通过面板下载');
+    if (!size) { await handle.close(); return { name, size, stream: Buffer.alloc(0) }; }
+    return { name, size, stream: handle.createReadStream({ start: 0, end: size - 1 }) };
+  } catch (error) { await handle.close().catch(() => {}); throw error; }
 }
 
 module.exports = { MAX_PLUGIN_BYTES, pluginRoot, list, upload, setEnabled, setDescription, remove, download, validateName, validateBinary };

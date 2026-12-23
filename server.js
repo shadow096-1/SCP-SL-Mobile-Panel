@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { pipeline } = require('node:stream');
 const storage = require('./storage');
 const plugins = require('./plugins');
 const updater = require('./updater');
@@ -78,13 +79,19 @@ function send(res, status, body, type = 'application/json; charset=utf-8', extra
     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
     ...extraHeaders,
   });
-  const output = Buffer.isBuffer(body) || typeof body === 'string' ? body : JSON.stringify(body);
+  const stream = typeof body?.pipe === 'function' ? body : null;
+  const output = stream || Buffer.isBuffer(body) || typeof body === 'string' ? body : JSON.stringify(body);
+  const finish = () => {
+    if (!stream) return res.end(output);
+    // pipeline 会在下载中断时关闭文件句柄。
+    pipeline(stream, res, () => {});
+  };
   const auditContext = res.auditContext;
-  if (!auditContext) return res.end(output);
+  if (!auditContext) return finish();
   res.auditContext = null;
   auditContext.store.record({ ...auditContext, store: undefined, status }).then(
-    () => res.end(output),
-    error => { console.error('写入操作记录失败：', error); res.end(output); },
+    finish,
+    error => { console.error('写入操作记录失败：', error); finish(); },
   );
 }
 
@@ -275,11 +282,11 @@ async function start() {
       if (action) res.auditContext = { store: audit, action, username: '未登录', actorId: '',
         ip: String(req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, ''),
         target: url.searchParams.get('id') || url.searchParams.get('name') || '' };
-      if (req.method === 'GET' && url.pathname === '/') return serveStatic(res, 'index.html', 'text/html; charset=utf-8');
-      if (req.method === 'GET' && url.pathname === '/app.js') return serveStatic(res, 'app.js', 'text/javascript; charset=utf-8');
-      if (req.method === 'GET' && url.pathname === '/config-editor.js') return serveStatic(res, 'config-editor.js', 'text/javascript; charset=utf-8');
-      if (req.method === 'GET' && url.pathname === '/manage.js') return serveStatic(res, 'manage.js', 'text/javascript; charset=utf-8');
-      if (req.method === 'GET' && url.pathname === '/style.css') return serveStatic(res, 'style.css', 'text/css; charset=utf-8');
+      if (req.method === 'GET' && url.pathname === '/') return await serveStatic(res, 'index.html', 'text/html; charset=utf-8');
+      if (req.method === 'GET' && url.pathname === '/app.js') return await serveStatic(res, 'app.js', 'text/javascript; charset=utf-8');
+      if (req.method === 'GET' && url.pathname === '/config-editor.js') return await serveStatic(res, 'config-editor.js', 'text/javascript; charset=utf-8');
+      if (req.method === 'GET' && url.pathname === '/manage.js') return await serveStatic(res, 'manage.js', 'text/javascript; charset=utf-8');
+      if (req.method === 'GET' && url.pathname === '/style.css') return await serveStatic(res, 'style.css', 'text/css; charset=utf-8');
       if (req.method === 'GET' && url.pathname === '/api/session') {
         const user = session(req, accounts);
         return send(res, 200, { authenticated: Boolean(user), user: user ? publicUser(user) : null });
@@ -288,6 +295,8 @@ async function start() {
       if (req.method === 'POST' && url.pathname === '/api/login') {
         if (!loginAllowed(req)) { res.auditContext = null; return fail(res, 429, '尝试次数过多，请 15 分钟后再试'); }
         const body = await bodyJson(req);
+        // 读取请求体期间可能已有并发尝试失败，需要再检查一次。
+        if (!loginAllowed(req)) { res.auditContext = null; return fail(res, 429, '尝试次数过多，请 15 分钟后再试'); }
         res.auditContext.target = String(body.username || 'owner');
         const user = accounts.login(body.username || 'owner', body.password);
         if (!user) {
@@ -306,6 +315,13 @@ async function start() {
       const user = session(req, accounts);
       if (!user) { res.auditContext = null; return fail(res, 401, '请先登录'); }
       if (res.auditContext) { res.auditContext.username = user.username; res.auditContext.actorId = user.id; }
+      // 玩家页每 8 秒自动刷新一次，同一搜索词只记录一次，避免审计日志无限增长。
+      if (action === '搜索玩家记录') {
+        const entry = sessions.get(cookie(req, 'scp_session'));
+        const search = `${url.searchParams.get('server') || 'main'}\n${url.searchParams.get('q')}`;
+        if (entry.lastSearch === search) res.auditContext = null;
+        else entry.lastSearch = search;
+      }
       const requirePermission = permission => {
         if (!accounts.can(user, permission)) throw new storage.HttpError(403, '当前账号没有此操作权限');
       };
@@ -541,9 +557,9 @@ async function start() {
         if (state !== 'true' && state !== 'false') throw new storage.HttpError(400, '插件状态无效');
         res.auditContext.target = `${kind || ''} / ${name || ''}`;
         const file = await plugins.download(roots, game.config.port, kind, name, state === 'true');
-        return send(res, 200, file.bytes, 'application/octet-stream', {
+        return send(res, 200, file.stream, 'application/octet-stream', {
           'Content-Disposition': `attachment; filename="${file.name}"`,
-          'Content-Length': file.bytes.length,
+          'Content-Length': file.size,
         });
       }
       if (req.method === 'POST' && url.pathname === '/api/plugins/upload') {
@@ -589,6 +605,7 @@ async function start() {
       }
       const status = error.status || (error.code === 'ENOENT' ? 404 : 500);
       if (status === 500) console.error(error);
+      if (res.headersSent) return res.destroy();
       fail(res, status, status === 500 ? '服务器内部错误' : error.message);
     }
   };

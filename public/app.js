@@ -7,6 +7,7 @@ let original = '';
 let revision = '';
 let toastTimer;
 let editorMode = 'structured';
+let openSequence = 0;
 window.panelServerId = localStorage.getItem('scp-panel-server') || 'main';
 window.panelServerUrl = url => {
   const parsed = new URL(url, window.location.origin);
@@ -17,6 +18,8 @@ window.panelServerUrl = url => {
 async function api(url, options = {}) {
   const response = await fetch(window.panelServerUrl(url), {
     credentials: 'same-origin',
+    // 读取请求最多等 60 秒，避免卡住的请求让自动刷新一直停住。
+    signal: options.method ? undefined : AbortSignal.timeout?.(60000),
     headers: options.body ? { 'Content-Type': 'application/json' } : {},
     ...options,
   });
@@ -240,12 +243,13 @@ async function refreshFiles() {
 }
 
 async function openFile(file) {
+  const sequence = ++openSequence;
   if (current?.id === file.id) return;
   if (isDirty() && !confirm('当前修改尚未保存，确定放弃吗？')) return;
   try {
     const serverId = window.panelServerId;
     const data = await api(`/api/file?id=${encodeURIComponent(file.id)}`);
-    if (serverId !== window.panelServerId) return;
+    if (serverId !== window.panelServerId || sequence !== openSequence) return;
     current = file;
     original = data.content;
     revision = data.revision;
@@ -267,8 +271,10 @@ async function openFile(file) {
 async function reloadCurrent() {
   if (!current) return;
   if (isDirty() && !confirm('确定放弃未保存的修改并重新加载吗？')) return;
+  const file = current;
   try {
-    const data = await api(`/api/file?id=${encodeURIComponent(current.id)}`);
+    const data = await api(`/api/file?id=${encodeURIComponent(file.id)}`);
+    if (current !== file) return;
     original = data.content;
     revision = data.revision;
     $('editor').value = data.content;
@@ -282,10 +288,12 @@ async function save() {
   if (!window.panelCan('config.write')) return;
   if (!isDirty()) return;
   const content = $('editor').value;
+  const file = current;
   $('save').disabled = true;
   $('save-bottom').disabled = true;
   try {
-    const data = await api('/api/file', { method: 'POST', body: JSON.stringify({ id: current.id, content, revision }) });
+    const data = await api('/api/file', { method: 'POST', body: JSON.stringify({ id: file.id, content, revision }) });
+    if (current !== file) return;
     original = content;
     revision = data.revision;
     updateEditorState();

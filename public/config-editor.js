@@ -169,7 +169,11 @@ const ConfigEditor = (() => {
       const commentAt = inlineComment(raw);
       const valuePart = commentAt < 0 ? raw : raw.slice(0, commentAt);
       const value = valuePart.trim();
-      const next = lines.slice(i + 1).find(item => item.text.trim() && !/^\s*#/.test(item.text));
+      // 不能用 lines.slice()：每行复制一次数组，大文件会让手机浏览器卡死、内存暴涨。
+      let next = null;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j].text.trim() && !/^\s*#/.test(lines[j].text)) { next = lines[j]; break; }
+      }
       const nextIndent = next ? next.text.match(/^\s*/)[0].replace(/\t/g, '    ').length : -1;
       if (!value && nextIndent > indent) { groups.push({ indent, key: match[2] }); continue; }
       if (/^(?:[|>][+-]?|[\[{!&*])/.test(value)) { skipped++; continue; }

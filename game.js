@@ -13,6 +13,10 @@ const { PlayerStore } = require('./players');
 const execFileAsync = promisify(execFile);
 const CONSOLE_ENCODINGS = new Set(['auto', 'utf8', 'gb18030']);
 
+// 进程扫描结果在所有游戏服实例间共享：同一时间最多运行一次 PowerShell，
+// 否则多台手机 / 多个服务器轮询时会堆积大量 powershell.exe。
+const processScan = { expires: 0, promise: null };
+
 function encodeQqConsoleCommand(command) {
   const match = /^qqmsg[ \t]+(.+)$/i.exec(command);
   if (!match) return command;
@@ -79,7 +83,7 @@ class GameManager {
     this.lines = [];
     this.sequence = 0;
     this.pending = '';
-    this.externalCache = { expires: 0, items: [] };
+    this.starting = false;
     this.cpuSample = null;
     this.playerStore = new PlayerStore(dataDir);
     this.playerQuery = null;
@@ -222,7 +226,7 @@ class GameManager {
   }
 
   async configure(executable, port, playersCommand = 'players', consoleEncoding = 'auto') {
-    if (this.child) throw new HttpError(409, '请先停止由面板管理的游戏服务');
+    if (this.child || this.starting) throw new HttpError(409, '请先停止由面板管理的游戏服务');
     if (typeof executable !== 'string' || !path.isAbsolute(executable) || path.basename(executable).toLowerCase() !== 'localadmin.exe') {
       throw new HttpError(400, '请输入服务器上 LocalAdmin.exe 的完整路径');
     }
@@ -297,7 +301,20 @@ class GameManager {
 
   async externalProcesses() {
     if (process.platform !== 'win32') return [];
-    if (Date.now() < this.externalCache.expires) return this.externalCache.items;
+    if (!processScan.promise || Date.now() >= processScan.expires) {
+      processScan.expires = Infinity;
+      const scan = this.scanProcesses();
+      processScan.promise = scan;
+      const settle = () => { if (processScan.promise === scan) processScan.expires = Date.now() + 12000; };
+      scan.then(settle, settle);
+    }
+    const all = await processScan.promise;
+    const managed = this.managedPids?.() || new Set();
+    return all.filter(item => item.pid !== this.child?.pid && !managed.has(item.pid))
+      .filter(item => this.matchesExternal(item));
+  }
+
+  async scanProcesses() {
     try {
       const run = script => execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
         windowsHide: true, timeout: 7000, maxBuffer: 256 * 1024,
@@ -309,23 +326,16 @@ class GameManager {
         ({ stdout } = await run("Get-Process -Name LocalAdmin -ErrorAction SilentlyContinue | Select-Object @{Name='ProcessId';Expression={$_.Id}},@{Name='ExecutablePath';Expression={$_.Path}} | ConvertTo-Json -Compress"));
       }
       const raw = stdout.trim() ? JSON.parse(stdout.trim()) : [];
-      const all = Array.isArray(raw) ? raw : [raw];
-      const managed = this.managedPids?.() || new Set();
-      const items = all.filter(item => item && Number(item.ProcessId) !== this.child?.pid && !managed.has(Number(item.ProcessId))).map(item => ({
+      return (Array.isArray(raw) ? raw : [raw]).filter(Boolean).map(item => ({
         pid: Number(item.ProcessId), executable: item.ExecutablePath || '', commandLine: item.CommandLine || '',
-      })).filter(item => this.matchesExternal(item));
-      this.externalCache = { expires: Date.now() + 12000, items };
-      return items;
+      }));
     } catch (error) {
       try {
         const { stdout } = await execFileAsync('tasklist.exe', ['/FI', 'IMAGENAME eq LocalAdmin.exe', '/FO', 'CSV', '/NH'], {
           windowsHide: true, timeout: 7000, maxBuffer: 256 * 1024,
         });
-        const items = stdout.split(/\r?\n/).map(line => /^"LocalAdmin\.exe","(\d+)"/i.exec(line.trim())).filter(Boolean)
-          .map(match => ({ pid: Number(match[1]), executable: '', commandLine: '' }))
-          .filter(item => item.pid !== this.child?.pid && !(this.managedPids?.() || new Set()).has(item.pid));
-        this.externalCache = { expires: Date.now() + 12000, items };
-        return items;
+        return stdout.split(/\r?\n/).map(line => /^"LocalAdmin\.exe","(\d+)"/i.exec(line.trim())).filter(Boolean)
+          .map(match => ({ pid: Number(match[1]), executable: '', commandLine: '' }));
       } catch {
         throw new HttpError(503, `无法检查现有 LocalAdmin 进程：${error.message}`);
       }
@@ -376,9 +386,16 @@ class GameManager {
   }
 
   async start(preserveIdleRestart = false) {
+    if (this.starting) throw new HttpError(409, '游戏服务正在启动中');
+    this.starting = true;
+    try { return await this.launch(preserveIdleRestart); }
+    finally { this.starting = false; }
+  }
+
+  async launch(preserveIdleRestart) {
     if (this.child) throw new HttpError(409, '游戏服务已由面板启动');
     if (!this.config.executable) throw new HttpError(400, '请先设置 LocalAdmin.exe 路径');
-    this.externalCache.expires = 0;
+    processScan.expires = 0;
     const external = await this.externalProcesses();
     if (external.length) throw new HttpError(409, '检测到已运行的 LocalAdmin。请先在原窗口正常关闭它，再从面板启动');
     await this.applyPending();
@@ -402,6 +419,11 @@ class GameManager {
     const stderrDecoder = new ConsoleLineDecoder(this.config.consoleEncoding);
     child.stdout.on('data', data => stdoutDecoder.feed(data).forEach(line => this.append(line)));
     child.stderr.on('data', data => stderrDecoder.feed(data).forEach(line => this.append(line)));
+    // 没有这些监听时，游戏进程刚退出就写命令会触发 EPIPE 并让整个面板崩溃。
+    child.on('error', error => this.append(`[面板] LocalAdmin 进程错误：${error.message}\n`));
+    child.stdin.on('error', error => this.append(`[面板] 向 LocalAdmin 发送命令失败：${error.message}\n`));
+    child.stdout.on('error', () => {});
+    child.stderr.on('error', () => {});
     child.once('exit', (code, signal) => {
       stdoutDecoder.flush().forEach(line => this.append(line));
       stderrDecoder.flush().forEach(line => this.append(line));
@@ -410,7 +432,7 @@ class GameManager {
       this.ready = false;
       this.clearIdleRestartTimer();
       this.idleSince = null;
-      this.externalCache.expires = 0;
+      processScan.expires = 0;
       this.playerStore.clearOnline();
       const shouldRestart = this.restartAfterPending;
       const preserveIdleRestart = this.idleRestartTriggered;
@@ -646,7 +668,7 @@ class ServerRegistry {
     return this.entries.map(row => {
       const game = this.games.get(row.id);
       return { ...row, port: game?.config.port || 7777, executable: game?.config.executable || '',
-        mode: game?.child ? 'managed' : 'stopped' };
+        mode: game?.child || game?.starting ? 'managed' : 'stopped' };
     });
   }
 
@@ -721,7 +743,7 @@ class ServerRegistry {
   async remove(id) {
     if (id === 'main') throw new HttpError(409, '不能删除默认服务器');
     const game = this.get(id);
-    if (game.child) throw new HttpError(409, '请先关闭这台游戏服务器');
+    if (game.child || game.starting) throw new HttpError(409, '请先关闭这台游戏服务器');
     if ((await game.externalProcesses()).length) throw new HttpError(409, '检测到这台游戏服务器仍在原窗口运行');
     const entry = this.entry(id);
     this.entries = this.entries.filter(row => row.id !== id);

@@ -1,6 +1,8 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const { createReadStream } = require('node:fs');
+const readline = require('node:readline');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { TextDecoder } = require('node:util');
@@ -584,11 +586,18 @@ class AuditStore {
     const entries = [];
     let skipped = 0;
     for (const name of names) {
-      const lines = (await fs.readFile(path.join(this.folder, name), 'utf8')).trim().split('\n');
-      for (let index = lines.length - 1; index >= 0; index--) {
+      // 逐行读取，只保留本页可能用到的最后几条，避免把整天的日志装进内存。
+      const needed = offset - skipped + limit + 1 - entries.length;
+      let tail = [];
+      const lines = readline.createInterface({ input: createReadStream(path.join(this.folder, name), 'utf8'), crlfDelay: Infinity });
+      for await (const line of lines) {
         let entry;
-        try { entry = JSON.parse(lines[index]); } catch { continue; }
+        try { entry = JSON.parse(line); } catch { continue; }
         if (search && !`${entry.username} ${entry.ip} ${entry.server || ''} ${entry.action} ${entry.target} ${entry.result}`.toLowerCase().includes(search)) continue;
+        tail.push(entry);
+        if (tail.length >= needed * 2) tail = tail.slice(-needed);
+      }
+      for (const entry of tail.slice(-needed).reverse()) {
         if (skipped < offset) { skipped++; continue; }
         entries.push(entry);
         if (entries.length > limit) return { entries: entries.slice(0, limit), nextOffset: offset + limit, hasMore: true, error: this.lastError };
@@ -738,6 +747,8 @@ class GameAdminLogStore {
         bytes = buffer;
       } finally { await handle.close(); }
       const next = bytes.lastIndexOf(10) + 1;
+      // 只解析完整的行：游戏可能正写到一半，截断的中文会被误判编码并记成一条乱码记录。
+      bytes = bytes.subarray(0, next);
       const anchor = Buffer.from(bytes.subarray(Math.max(0, next - 64), next));
       if (partialStart) bytes = bytes.subarray(bytes.indexOf(10) + 1);
       let content;

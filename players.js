@@ -288,7 +288,7 @@ class PlayerStore {
 
   view(search = '') {
     const q = String(search).trim().toLowerCase().slice(0, 80);
-    const records = [...this.records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const records = [...this.records.values()].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     const live = new Map(this.online.map(row => [row.steam64, row]));
     const project = row => ({ ...row, playSeconds: Math.min(2147483647, (row.playSeconds || 0) +
       (live.has(row.steam64) ? Math.max(0, Math.floor((Date.now() - live.get(row.steam64).joinedAt) / 1000)) : 0)) });

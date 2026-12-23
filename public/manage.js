@@ -12,6 +12,7 @@ let auditOffset = 0;
 let auditGeneration = 0;
 let auditSearchTimer;
 let gameAdminLoading = false;
+let gameAdminAgain = false;
 let gameAdminSearchTimer;
 let selectedPlayerId = '';
 let selectedPlayer = null;
@@ -154,6 +155,9 @@ async function selectPlayer(player) {
   byId('player-editor-id').textContent = `${player.steam64}@steam · 最近 IP：${player.ip || '未知'}`;
   levelRevision = '';
   badgeRevision = '';
+  remoteAdminRevision = '';
+  byId('player-admin-save').disabled = true;
+  byId('player-admin-group').replaceChildren();
   byId('player-level').value = player.level || 1;
   byId('player-minutes').value = Math.floor((player.playSeconds || 0) / 60);
   byId('player-tag').value = player.tag || '';
@@ -636,7 +640,8 @@ async function refreshAccounts() {
 }
 
 async function refreshGameAdminLogs() {
-  if (!window.panelUser?.owner || activeView !== 'game_admin' || gameAdminLoading) return;
+  if (!window.panelUser?.owner || activeView !== 'game_admin') return;
+  if (gameAdminLoading) { gameAdminAgain = true; return; }
   gameAdminLoading = true;
   const serverId = window.panelServerId;
   try {
@@ -665,7 +670,11 @@ async function refreshGameAdminLogs() {
       list.append(row);
     }
   } catch (error) { if (serverId === window.panelServerId) byId('game-admin-note').textContent = `读取游戏日志失败：${error.message}`; }
-  finally { gameAdminLoading = false; }
+  finally {
+    gameAdminLoading = false;
+    // 读取期间切换了服务器或改了搜索词，立即补读一次。
+    if (gameAdminAgain) { gameAdminAgain = false; refreshGameAdminLogs(); }
+  }
 }
 
 async function refreshAudit(reset = true) {
@@ -909,16 +918,18 @@ byId('player-badge-save').addEventListener('click', async () => {
 byId('player-admin-save').addEventListener('click', async () => {
   if (!selectedPlayerId || !window.panelUser?.owner || !remoteAdminRevision) return;
   const button = byId('player-admin-save');
+  const playerId = selectedPlayerId;
   button.disabled = true;
   try {
     const result = await panelApi('/api/player/admin', { method: 'POST', body: JSON.stringify({
-      steam64: selectedPlayerId, group: byId('player-admin-group').value, revision: remoteAdminRevision,
+      steam64: playerId, group: byId('player-admin-group').value, revision: remoteAdminRevision,
     }) });
+    if (selectedPlayerId !== playerId) return;
     remoteAdminRevision = result.revision;
     byId('player-admin-status').textContent = `已保存：${result.group || '普通玩家'}。请在游戏内重新登录后确认权限。`;
     panelToast('游戏管理员组已保存，原配置已备份');
   } catch (error) { panelToast(error.message, true); byId('player-admin-status').textContent = error.message; }
-  finally { button.disabled = false; }
+  finally { if (selectedPlayerId === playerId) button.disabled = false; }
 });
 byId('panel-update-form').addEventListener('submit', async event => {
   event.preventDefault();
