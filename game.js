@@ -45,9 +45,8 @@ class ConsoleLineDecoder {
       if (i > start) lines.push(this.decode(this.pending.subarray(start, i)) + '\n');
       start = i + 1;
     }
-    this.pending = this.pending.subarray(start);
-    // A console command can print without a newline. Keep a bounded tail.
-    if (this.pending.length > 65536) this.pending = this.pending.subarray(-65536);
+    // A short tail should not pin the input buffer between log bursts.
+    this.pending = Buffer.from(this.pending.subarray(Math.max(start, this.pending.length - 65536)));
     return lines;
   }
 
@@ -351,7 +350,8 @@ class GameManager {
     this.pending = parts.pop().slice(-4096);
     for (const part of parts) {
       if (!part.trim()) continue;
-      const line = part.slice(0, 4096);
+      const line = part.length > 4096 || chunk.length > 4096
+        ? Buffer.from(part.slice(0, 4096), 'utf16le').toString('utf16le') : part;
       this.lines.push({ sequence: ++this.sequence, time: new Date().toISOString(), text: line });
       if (/waiting for players/i.test(line)) {
         this.ready = true;
@@ -365,9 +365,11 @@ class GameManager {
         this.pendingExitRequested = true;
         try { this.sendCommand('exit'); } catch (error) { this.pendingError = error.message; }
       }
-      Promise.resolve(this.playerStore.observeLogLine(line)).catch(error => {
-        this.playerStore.error = `保存玩家记录失败：${error.message}`;
-      });
+      const write = this.playerStore.observeLogLine(line);
+      if (write && write !== this.observedWrite) {
+        this.observedWrite = write;
+        write.catch(error => { this.playerStore.error = `保存玩家记录失败：${error.message}`; });
+      }
       this.updateIdleRestart();
     }
     if (this.lines.length > 400) this.lines.splice(0, this.lines.length - 400);
@@ -493,8 +495,10 @@ class GameManager {
 
   playerStatus(search = '') { return this.playerStore.view(search); }
 
-  logs(after = 0) {
-    return { lines: this.lines.filter(line => line.sequence > after).slice(-200), latest: this.sequence };
+  logs(after = 0, limit = 200) {
+    if (after > this.sequence) after = 0;
+    const count = Math.min(200, Math.max(1, Math.trunc(limit) || 200));
+    return { lines: this.lines.slice(-count).filter(line => line.sequence > after), latest: this.sequence };
   }
 
   async status() {
@@ -529,6 +533,79 @@ class GameManager {
         nextAt: this.idleSince && this.idleRestartTimer ? new Date(this.idleSince + this.config.idleRestartMinutes * 60_000).toISOString() : null,
         triggered: this.idleRestartTriggered, error: this.idleRestartError },
     };
+  }
+}
+
+// One Windows snapshot for all managed instances. Only aggregate working
+// sets leave this function. No process names, paths or command lines.
+async function readWorkingSets() {
+  if (process.platform !== 'win32') throw new Error('Windows required');
+  const script = "Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Json -Compress";
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+    { windowsHide: true, timeout: 7000, maxBuffer: 1024 * 1024 });
+  const rows = JSON.parse(stdout.trim());
+  return Array.isArray(rows) ? rows : [rows];
+}
+
+function processTreeBytes(rows, roots) {
+  const rootSet = new Set(roots);
+  const bytes = new Map();
+  const children = new Map();
+  for (const row of rows) {
+    const pid = Number(row.ProcessId), parent = Number(row.ParentProcessId);
+    if (!pid || bytes.has(pid)) continue;
+    bytes.set(pid, row.WorkingSetSize == null ? NaN : Number(row.WorkingSetSize));
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(pid);
+  }
+  const totals = new Map();
+  for (const root of rootSet) {
+    if (!bytes.has(root)) continue;
+    const seen = new Set([root]);
+    let sum = 0;
+    for (const pid of seen) {
+      sum += bytes.get(pid);
+      for (const child of children.get(pid) || []) if (!rootSet.has(child)) seen.add(child);
+    }
+    if (Number.isSafeInteger(sum) && sum > 0) totals.set(root, sum);
+  }
+  return totals;
+}
+
+class MemoryMonitor {
+  constructor(read = readWorkingSets) {
+    this.read = read;
+    this.samples = new Map();
+    this.next = 0;
+    this.pending = null;
+  }
+
+  snapshot(registry) {
+    const games = registry.entries.map(({ id, name }) => {
+      const game = registry.get(id);
+      return { id, name, port: game.config.port, pid: game.child?.pid, started: game.started };
+    }).filter(game => game.pid);
+    const key = game => [game.id, game.pid, game.started].join('/');
+    if (games.length && !this.pending && Date.now() >= this.next) {
+      this.pending = this.read().then(rows => processTreeBytes(rows, games.map(game => game.pid)))
+        .catch(() => new Map()).then(totals => {
+          const samples = new Map();
+          for (const game of games) {
+            const bytes = totals.get(game.pid) ?? null;
+            const old = this.samples.get(key(game));
+            samples.set(key(game), { bytes, first: old?.first ?? bytes, at: Date.now() });
+          }
+          this.samples = samples;
+        }).finally(() => {
+          this.next = Date.now() + 60_000;
+          this.pending = null;
+        });
+    }
+    const bytes = process.memoryUsage.rss();
+    this.panelStart ??= bytes;
+    return { panel: { bytes, first: this.panelStart }, games: games.map(game => ({
+      name: game.name, port: game.port, ...this.samples.get(key(game)),
+    })) };
   }
 }
 
@@ -656,4 +733,4 @@ class ServerRegistry {
   }
 }
 
-module.exports = { GameManager, ServerRegistry, ConsoleLineDecoder, encodeQqConsoleCommand };
+module.exports = { MemoryMonitor, GameManager, ServerRegistry, ConsoleLineDecoder, encodeQqConsoleCommand };

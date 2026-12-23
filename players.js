@@ -65,6 +65,7 @@ class PlayerStore {
     this.pendingLog = null;
     this.pendingIpSteam64 = null;
     this.writeQueue = Promise.resolve();
+    this.queuedSave = null;
   }
 
   async init() {
@@ -102,8 +103,16 @@ class PlayerStore {
   }
 
   queueSave() {
-    this.writeQueue = this.writeQueue.catch(() => {}).then(() => this.save());
-    return this.writeQueue;
+    // One write in progress plus at most one pending snapshot. Changes
+    // arriving after save starts must wait for the next snapshot.
+    if (!this.queuedSave) {
+      this.queuedSave = this.writeQueue.catch(() => {}).then(() => {
+        this.queuedSave = null;
+        return this.save();
+      });
+      this.writeQueue = this.queuedSave;
+    }
+    return this.queuedSave;
   }
 
   record(player, now = new Date().toISOString()) {

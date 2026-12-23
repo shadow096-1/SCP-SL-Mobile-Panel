@@ -1,6 +1,6 @@
 {
   "name": "scp-sl-mobile-panel",
-  "version": "2.8.2",
+  "version": "2.8.3",
   "private": true,
   "description": "SCP:SL Windows server configuration web panel",
   "scripts": {

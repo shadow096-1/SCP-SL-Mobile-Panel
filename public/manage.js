@@ -20,6 +20,18 @@ let levelRevision = '';
 let badgeRevision = '';
 let gameMode = 'unknown';
 let serverRows = [];
+let logCursor = 0;
+let logTail = [];
+let autoRefreshing = false;
+let refreshGeneration = 0;
+
+function resetDashboard() {
+  refreshGeneration++;
+  logCursor = 0;
+  logTail = [];
+  byId('game-logs').textContent = '正在加载…';
+  byId('process-memory').hidden = true;
+}
 const badgeColorNames = { pink: '粉色', red: '红色', brown: '棕色', silver: '银色', light_green: '浅绿',
   crimson: '绯红', cyan: '青色', aqua: '水蓝', deep_pink: '深粉', tomato: '番茄红', yellow: '黄色',
   magenta: '品红', blue_green: '蓝绿', orange: '橙色', lime: '黄绿', green: '绿色', emerald: '祖母绿',
@@ -120,7 +132,7 @@ async function switchServer(id, force = false) {
   badgeRevision = '';
   gameMode = 'unknown';
   byId('player-editor-card').hidden = true;
-  byId('game-logs').textContent = '正在加载…';
+  resetDashboard();
   byId('online-player-list').replaceChildren();
   byId('known-player-list').replaceChildren();
   byId('server-select').value = id;
@@ -340,13 +352,47 @@ function bytesText(bytes) {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
+function showMemory(memory) {
+  const card = byId('process-memory');
+  card.hidden = !memory;
+  if (!memory) return;
+  const rows = byId('memory-rows');
+  rows.replaceChildren();
+  function add(label, sample) {
+    const row = document.createElement('div');
+    row.className = 'memory-row';
+    const title = document.createElement('span');
+    title.textContent = label;
+    const value = document.createElement('strong');
+    value.textContent = sample.bytes === undefined ? '采集中…' : sample.bytes === null ? '暂不可用' :
+      sample.bytes >= 1024 ** 3 ? bytesText(sample.bytes) : Math.round(sample.bytes / 1024 ** 2) + ' MB';
+    row.append(title, value);
+    if (Number.isFinite(sample.bytes)) {
+      const detail = document.createElement('small');
+      const delta = Math.round((sample.bytes - sample.first) / 1024 ** 2);
+      const when = sample.at ? new Date(sample.at).toLocaleTimeString('zh-CN', { hour12: false }) : '实时';
+      detail.textContent = `${when} · 较首次采样 ${delta > 0 ? '+' : ''}${delta} MB`;
+      row.append(detail);
+    }
+    rows.append(row);
+  }
+  add('管理面板 · Node.js', memory.panel);
+  for (const game of memory.games) add(`${game.name} · ${game.port}`, game);
+  byId('memory-note').textContent = memory.games.length
+    ? '每分钟左右采样一次。每个服包含 LocalAdmin 和子进程，可能重复统计共享内存。'
+    : '启动由面板管理的游戏服后，这里会按端口显示内存。';
+}
+
 async function refreshGame() {
   if (byId('app').hidden || activeView !== 'dashboard') return;
   if (!window.panelCan('server.view')) return;
   const serverId = window.panelServerId;
+  const generation = ++refreshGeneration;
+  const current = () => serverId === window.panelServerId && generation === refreshGeneration && !byId('app').hidden;
   try {
-    const result = await panelApi('/api/game/status');
-    if (serverId !== window.panelServerId) return;
+    const result = await panelApi('/api/game/status?memory=1');
+    if (!current()) return;
+    showMemory(result.memory);
     const mode = result.mode;
     gameMode = mode;
     byId('game-state').textContent = mode === 'managed' ? (result.ready ? '运行中' : '启动中') : mode === 'external' ? '原窗口运行中' : '已停止';
@@ -386,18 +432,25 @@ async function refreshGame() {
     const hint = byId('external-hint');
     hint.hidden = mode !== 'external' && !result.discoveryError;
     hint.textContent = result.discoveryError || '原 LocalAdmin.exe 仍在运行。请在原窗口输入 exit 正常关闭，再从此面板启动。';
-    if (window.panelCan('players.records')) {
-      const logs = await panelApi('/api/game/logs?after=0');
-      if (serverId !== window.panelServerId) return;
-      byId('game-logs').textContent = logs.lines.length ? logs.lines.slice(-80).map(item => item.text).join('\n') : '暂无记录。';
+    if (window.panelCan('players.records') || window.panelCan('server.console')) {
+      if (result.latest < logCursor) { logCursor = 0; logTail = []; }
+      if (!logCursor || result.latest !== logCursor) {
+        const logs = await panelApi(`/api/game/logs?after=${logCursor}&limit=80`);
+        if (!current()) return;
+        if (logs.latest < logCursor) logTail = [];
+        logTail = logTail.concat(logs.lines.map(item => item.text)).slice(-80);
+        logCursor = logs.latest;
+        byId('game-logs').textContent = logTail.length ? logTail.join('\n') : '暂无记录。';
+      }
     }
     if (window.panelUser?.owner) {
       const panel = await panelApi('/api/panel/version');
+      if (!current()) return;
       byId('panel-version').textContent = `v${panel.version}`;
       byId('panel-update').disabled = panel.runningServers > 0;
     }
   } catch (error) {
-    if (serverId !== window.panelServerId) return;
+    if (!current()) return;
     byId('game-state').textContent = '读取失败';
     byId('game-detail').textContent = error.message;
   }
@@ -650,6 +703,7 @@ async function refreshAudit(reset = true) {
 }
 
 function applyAccess() {
+  resetDashboard();
   const can = window.panelCan;
   selectedPlayerId = '';
   selectedPlayer = null;
@@ -924,9 +978,14 @@ function onPanelLogin() {
 window.addEventListener('panel-login', onPanelLogin);
 // Also recover if an older cached app.js has already restored the session.
 if (window.panelUser) onPanelLogin();
-setInterval(() => {
-  if (byId('app').hidden) return;
-  if (activeView === 'dashboard') refreshGame();
-  if (activeView === 'players') refreshPlayerRecords();
-  if (activeView === 'game_admin') refreshGameAdminLogs();
-}, 8000);
+async function refreshVisiblePage() {
+  if (document.hidden || byId('app').hidden || autoRefreshing) return;
+  autoRefreshing = true;
+  try {
+    if (activeView === 'dashboard') await refreshGame();
+    else if (activeView === 'players') await refreshPlayerRecords();
+    else if (activeView === 'game_admin') await refreshGameAdminLogs();
+  } finally { autoRefreshing = false; }
+}
+document.addEventListener('visibilitychange', refreshVisiblePage);
+setInterval(refreshVisiblePage, 8000);

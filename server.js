@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const storage = require('./storage');
 const plugins = require('./plugins');
 const updater = require('./updater');
-const { ServerRegistry } = require('./game');
+const { ServerRegistry, MemoryMonitor } = require('./game');
 const { AccountStore, PERMISSIONS, publicUser } = storage;
 const { AuditStore } = storage;
 const panelVersion = require('./package.json').version;
@@ -239,14 +239,32 @@ async function start() {
   const roots = storage.rootsFromEnvironment();
   const registry = new ServerRegistry(dataDir, roots);
   await registry.init();
+  const memory = new MemoryMonitor();
   const gameAdminStores = new Map();
+  const housekeeping = setInterval(() => {
+    const now = Date.now();
+    for (const [token, entry] of sessions) if (now > entry.expires) sessions.delete(token);
+    for (const [ip, entry] of failures) if (now - entry.start > 15 * 60_000) failures.delete(ip);
+    for (const [port, entry] of gameAdminStores) {
+      if (now - entry.lastUse > 15 * 60_000 && entry.store && !entry.store.scanning && !entry.store.dirty) {
+        gameAdminStores.delete(port);
+      }
+    }
+  }, 5 * 60_000);
+  housekeeping.unref();
   async function gameAdminStore(port) {
     if (!gameAdminStores.has(port)) {
       const store = new storage.GameAdminLogStore(dataDir, roots, port);
-      const loading = store.init().then(() => store).catch(error => { gameAdminStores.delete(port); throw error; });
-      gameAdminStores.set(port, loading);
+      const entry = {};
+      entry.loading = store.init().then(() => {
+        entry.store = store;
+        return store;
+      }).catch(error => { gameAdminStores.delete(port); throw error; });
+      gameAdminStores.set(port, entry);
     }
-    return gameAdminStores.get(port);
+    const entry = gameAdminStores.get(port);
+    entry.lastUse = Date.now();
+    return entry.loading;
   }
   let updating = false;
   const handler = async (req, res) => {
@@ -383,10 +401,15 @@ async function start() {
         res.auditContext.target = String(body.id || '');
         return send(res, 200, await serializeWrite(body.id, () => storage.restoreBackup(roots, serverDataDir, body.id, body.name, body.revision)));
       }
-      if (req.method === 'GET' && url.pathname === '/api/game/status') { requirePermission('server.view'); return send(res, 200, await game.status()); }
+      if (req.method === 'GET' && url.pathname === '/api/game/status') {
+        requirePermission('server.view');
+        const result = await game.status();
+        if (url.searchParams.get('memory') === '1') result.memory = memory.snapshot(registry);
+        return send(res, 200, result);
+      }
       if (req.method === 'GET' && url.pathname === '/api/game/logs') {
         if (!accounts.can(user, 'players.records') && !accounts.can(user, 'server.console')) throw new storage.HttpError(403, '当前账号没有查看控制台的权限');
-        return send(res, 200, game.logs(Number(url.searchParams.get('after') || 0)));
+        return send(res, 200, game.logs(Number(url.searchParams.get('after') || 0), Number(url.searchParams.get('limit') || 200)));
       }
       if (req.method === 'POST' && url.pathname === '/api/game/command') {
         requirePermission('server.console');
@@ -574,6 +597,7 @@ async function start() {
       ? { pfx: fs.readFileSync(tlsPfx), passphrase: tlsPfxPassword }
       : { cert: fs.readFileSync(tlsCert), key: fs.readFileSync(tlsKey) }, handler)
     : http.createServer(handler);
+  server.once('close', () => clearInterval(housekeeping));
   server.listen(port, host, () => console.log(`SCP:SL 面板已启动：http${hasTls ? 's' : ''}://${host}:${port}`));
   return server;
 }

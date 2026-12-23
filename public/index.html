@@ -50,6 +50,11 @@
         <article class="metric-card"><span>Windows CPU</span><strong id="machine-cpu">—</strong><small>整台服务器的使用率</small></article>
         <article class="metric-card"><span>Windows 内存</span><strong id="machine-memory">—</strong><small>整台服务器的已用内存</small></article>
       </div>
+      <section class="control-card memory-card" id="process-memory" hidden>
+        <div class="card-heading"><h2>各进程内存</h2></div>
+        <div id="memory-rows"></div>
+        <p class="muted small-text" id="memory-note"></p>
+      </section>
       <section class="control-card" id="game-control-card"><div class="card-heading"><h2>游戏控制</h2><p>首次使用需填写这台 Windows 服务器上的 LocalAdmin.exe 完整路径和游戏端口。</p></div>
         <form id="game-config-form" class="form-grid"><label>LocalAdmin.exe 路径<input id="game-executable" type="text" placeholder="例如 D:\\SCPSL\\LocalAdmin.exe" autocomplete="off" required></label><label>游戏端口<input id="game-port" type="number" min="1" max="65535" value="7777" required></label><button class="secondary" type="submit">保存设置</button></form>
         <form id="idle-restart-form" class="form-grid"><label>无人自动重启（分钟，1 天 = 1440）<input id="idle-restart-minutes" type="number" min="0" max="1440" step="1" value="1440" required></label><button class="secondary" type="submit">保存无人重启设置</button></form>

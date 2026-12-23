@@ -630,7 +630,14 @@ function describeGameAdminAction(detail) {
   return { action, target, item: /^(?:item|an?\s+item)$/i.test(item) ? '' : item };
 }
 
+// Regex captures and string slices may retain a whole decoded round log.
+// Copy only the fields that survive the scan, including non-ASCII names.
+function copyField(value) {
+  return Buffer.from(value, 'utf16le').toString('utf16le');
+}
+
 function parseGameAdminLine(line, fileName = '') {
+  if (!/Remote Admin/i.test(line)) return null;
   const match = /^\s*(.+?)\s*\|\s*(Remote Admin(?:\s*-\s*[^|]+)?)\s*\|\s*([^|]*)\|\s*(.+?)\s*$/i.exec(line);
   if (!match) return null;
   const rawTime = match[1].trim();
@@ -639,11 +646,11 @@ function parseGameAdminLine(line, fileName = '') {
   const original = match[4].trim();
   const actorMatch = /^(.+?)\s*\((7656119\d{10}@steam|[^()]+@(?:northwood|discord))\)/i.exec(original);
   const sensitive = /(?:password|passwd|token|secret|auth(?:entication)?\s*(?:key|token))\b/i.test(original);
-  const detail = sensitive ? '[敏感内容已隐藏]' : original.slice(0, 1000);
-  const type = match[2].trim();
+  const detail = sensitive ? '[敏感内容已隐藏]' : copyField(original.slice(0, 1000));
+  const type = copyField(match[2].trim());
   const id = crypto.createHash('sha256').update(`${fileName}\0${rawTime}\0${original}`).digest('hex');
-  return { id, time: new Date(parsedTime).toISOString(), type, actor: actorMatch?.[1].trim() || '未识别管理员',
-    actorId: actorMatch?.[2] || '', detail, source: fileName, ...describeGameAdminAction(detail) };
+  return { id, time: new Date(parsedTime).toISOString(), type, actor: copyField(actorMatch?.[1].trim() || '未识别管理员'),
+    actorId: copyField(actorMatch?.[2] || ''), detail, source: fileName, ...describeGameAdminAction(detail) };
 }
 
 class GameAdminLogStore {
@@ -654,7 +661,8 @@ class GameAdminLogStore {
     this.entries = [];
     this.known = new Set();
     this.scanned = new Map();
-    this.queue = Promise.resolve();
+    this.scanning = null;
+    this.dirty = false;
   }
 
   async init() {
@@ -680,55 +688,82 @@ class GameAdminLogStore {
   }
 
   scan() {
-    const task = this.queue.catch(() => {}).then(async () => {
-      let files;
-      try { files = (await fs.readdir(this.folder, { withFileTypes: true }))
+    if (!this.scanning) {
+      this.scanning = this.scanFiles().finally(() => { this.scanning = null; });
+    }
+    return this.scanning;
+  }
+
+  async scanFiles() {
+    let files;
+    try {
+      files = (await fs.readdir(this.folder, { withFileTypes: true }))
         .filter(row => row.isFile() && /\.(?:txt|log)$/i.test(row.name))
-        .sort((a, b) => b.name.localeCompare(a.name)).slice(0, 40); }
-      catch (error) {
-        if (error.code === 'ENOENT') return `未找到游戏回合日志：${this.folder}`;
-        throw error;
-      }
-      if (!files.length) return `游戏回合日志目录中暂无日志：${this.folder}`;
-      let changed = false;
-      let readError = null;
-      for (const file of files) {
-        const full = path.join(this.folder, file.name);
-        const stat = await fs.stat(full).catch(error => { readError = `无法检查 ${file.name}：${error.message}`; return null; });
-        if (!stat?.isFile() || this.scanned.get(file.name) === `${stat.size}:${stat.mtimeMs}`) continue;
-        const length = Math.min(stat.size, 2 * 1024 * 1024);
-        const offset = stat.size - length;
-        const handle = await fs.open(full, 'r').catch(error => { readError = `无法读取 ${file.name}：${error.message}`; return null; });
-        if (!handle) continue;
-        let bytes;
-        try {
-          const buffer = Buffer.alloc(length);
-          const result = await handle.read(buffer, 0, length, offset);
-          bytes = buffer.subarray(0, result.bytesRead);
-        } finally { await handle.close(); }
-        let content;
-        try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-        catch { content = new TextDecoder('gb18030').decode(bytes); }
-        if (offset) content = content.slice(content.indexOf('\n') + 1);
-        for (const line of content.split(/\r?\n/)) {
-          const entry = parseGameAdminLine(line, `${this.port}/${file.name}`);
-          if (!entry || this.known.has(entry.id)) continue;
-          this.entries.push(entry);
-          this.known.add(entry.id);
-          changed = true;
+        .sort((a, b) => b.name.localeCompare(a.name)).slice(0, 40);
+    } catch (error) {
+      if (error.code === 'ENOENT') return `未找到游戏回合日志：${this.folder}`;
+      throw error;
+    }
+    const current = new Set(files.map(file => file.name));
+    for (const name of this.scanned.keys()) if (!current.has(name)) this.scanned.delete(name);
+    if (!files.length) return `游戏回合日志目录中暂无日志：${this.folder}`;
+    let readError = null;
+    for (const file of files) {
+      const full = path.join(this.folder, file.name);
+      const stat = await fs.stat(full).catch(error => { readError = `无法检查 ${file.name}：${error.message}`; return null; });
+      if (!stat?.isFile()) continue;
+      const previous = this.scanned.get(file.name);
+      const sameFile = previous && previous.ino === stat.ino && previous.created === stat.birthtimeMs;
+      if (sameFile && previous.size === stat.size && previous.mtime === stat.mtimeMs) continue;
+      const handle = await fs.open(full, 'r').catch(error => { readError = `无法读取 ${file.name}：${error.message}`; return null; });
+      if (!handle) continue;
+      const floor = Math.max(0, stat.size - 2 * 1024 * 1024);
+      let offset = floor;
+      let partialStart = floor > 0;
+      let bytes;
+      try {
+        // Resume on a line boundary. Check the preceding bytes in case a log
+        // was truncated and grew past the old size between two requests.
+        if (sameFile && stat.size > previous.size && previous.next >= floor && previous.next > 0) {
+          const probe = Buffer.alloc(previous.anchor.length);
+          await handle.read(probe, 0, probe.length, previous.next - probe.length);
+          if (probe.equals(previous.anchor)) {
+            offset = previous.next;
+            partialStart = false;
+          }
         }
-        this.scanned.set(file.name, `${stat.size}:${stat.mtimeMs}`);
+        const buffer = Buffer.alloc(stat.size - offset);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+        if (bytesRead !== buffer.length) continue;
+        bytes = buffer;
+      } finally { await handle.close(); }
+      const next = bytes.lastIndexOf(10) + 1;
+      const anchor = Buffer.from(bytes.subarray(Math.max(0, next - 64), next));
+      if (partialStart) bytes = bytes.subarray(bytes.indexOf(10) + 1);
+      let content;
+      try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch { content = new TextDecoder('gb18030').decode(bytes); }
+      for (const line of content.split(/\r?\n/)) {
+        const entry = parseGameAdminLine(line, `${this.port}/${file.name}`);
+        if (!entry || this.known.has(entry.id)) continue;
+        this.entries.push(entry);
+        this.known.add(entry.id);
+        this.dirty = true;
       }
-      if (changed) {
+      this.scanned.set(file.name, { ino: stat.ino, created: stat.birthtimeMs, mtime: stat.mtimeMs,
+        size: stat.size, next: next ? offset + next : 0, anchor });
+      if (this.entries.length > 5000) {
         this.entries.sort((a, b) => a.time.localeCompare(b.time));
         this.entries = this.entries.slice(-5000);
         this.known = new Set(this.entries.map(row => row.id));
-        await this.save();
       }
-      return readError;
-    });
-    this.queue = task;
-    return task;
+    }
+    if (this.dirty) {
+      this.entries.sort((a, b) => a.time.localeCompare(b.time));
+      await this.save();
+      this.dirty = false;
+    }
+    return readError;
   }
 
   async list(search = '', limit = 100) {
