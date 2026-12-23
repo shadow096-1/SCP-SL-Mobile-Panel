@@ -27,9 +27,14 @@ function rootsFromEnvironment(env = process.env) {
   };
 }
 
+function validSegment(part) {
+  return /^[\p{L}\p{M}\p{N}_. -]+$/u.test(part) && !/[. ]$/.test(part) &&
+    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part);
+}
+
 function safeSegments(relative) {
   const parts = relative.split('/');
-  if (parts.length > 4 || parts.some(part => !/^[A-Za-z0-9_.-]+$/.test(part) || part === '.' || part === '..')) {
+  if (parts.length > 4 || parts.some(part => !validSegment(part))) {
     throw new HttpError(400, '无效文件');
   }
   return parts;
@@ -94,7 +99,7 @@ async function listFiles(roots) {
     try { entries = await fs.readdir(path.join(root, ...parts), { withFileTypes: true }); }
     catch (error) { if (error.code === 'ENOENT') return; throw error; }
     for (const entry of entries) {
-      if (!/^[A-Za-z0-9_.-]+$/.test(entry.name) || entry.name === '.' || entry.name === '..') continue;
+      if (!validSegment(entry.name)) continue;
       const next = [...parts, entry.name];
       if (entry.isDirectory() && next.length < 4) await scan(root, kind, group, next);
       else if (entry.isFile() && (kind === 'exiled' ? /\.ya?ml$/i : /\.(?:ya?ml|txt)$/i).test(entry.name)) {
@@ -545,6 +550,50 @@ class AccountStore {
   }
 }
 
+// Retention is opt-in. Only panel-generated files under known roots qualify.
+async function prunePanelFiles(root, serverDirs, policy, now = Date.now()) {
+  let removed = 0;
+  async function entries(folder) {
+    try {
+      const info = await fs.lstat(folder);
+      if (!info.isDirectory() || info.isSymbolicLink()) return [];
+      return await fs.readdir(folder, { withFileTypes: true });
+    } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  }
+  async function prune(folder, days, pattern, keepLatest) {
+    if (!Number.isInteger(days) || days < 1) return;
+    const cutoff = now - days * 86400000;
+    const kept = new Set();
+    const files = (await entries(folder)).filter(row => row.isFile()).map(row => row.name).sort().reverse();
+    for (const file of files) {
+      const match = pattern.exec(file);
+      if (!match) continue;
+      const key = (match[1] || 'config').toLowerCase();
+      if (keepLatest && !kept.has(key)) { kept.add(key); continue; }
+      const full = path.join(folder, file);
+      const stat = await fs.lstat(full);
+      if (stat.isFile() && stat.mtimeMs < cutoff && Date.parse(file.slice(0,10)) < cutoff) {
+        await fs.unlink(full);
+        removed++;
+      }
+    }
+  }
+  await prune(path.join(root, 'audit'), policy.auditDays, /^\d{4}-\d{2}-\d{2}\.jsonl$/, false);
+  if (policy.backupDays > 0) {
+    for (const dir of serverDirs) {
+      for (const section of ['backups', 'plugin-backups']) {
+        const base = path.join(dir, section);
+        const pattern = section === 'backups' ? /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[a-f0-9]{8}\.bak$/
+          : /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[a-f0-9]{8,12}-(?:deleted-)?(.+\.dll)(?:\.disabled)?$/i;
+        for (const folder of await entries(base)) {
+          if (folder.isDirectory()) await prune(path.join(base, folder.name), policy.backupDays, pattern, true);
+        }
+      }
+    }
+  }
+  return removed;
+}
+
 class AuditStore {
   constructor(dataDir) {
     this.folder = path.join(dataDir, 'audit');
@@ -787,7 +836,7 @@ class GameAdminLogStore {
   }
 }
 
-module.exports = { HttpError, rootsFromEnvironment, parseId, listFiles, readFile, downloadFile, saveFile, listBackups, restoreBackup,
+module.exports = { prunePanelFiles, HttpError, rootsFromEnvironment, parseId, listFiles, readFile, downloadFile, saveFile, listBackups, restoreBackup,
   getRemoteAdmin, setRemoteAdmin, getPlayerLevel, setPlayerLevel, getPlayerBadge, setPlayerBadge,
   validatePlayerLevel, validatePlayerBadge,
   AccountStore, PERMISSIONS, publicUser, AuditStore, GameAdminLogStore, parseGameAdminLine };

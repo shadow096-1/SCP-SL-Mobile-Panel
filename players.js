@@ -37,14 +37,71 @@ function parsePlayerLine(line) {
 
 function parseSnapshot(lines) {
   const players = new Map();
+  const headers = lines.map(line => String(line).replace(/<[^>]*>/g, '').replace(/^\[[^\]]+\]\s*/, '').trim())
+    .map(line => /^list of players\s*\(\s*(\d+)\s*\)\s*[:：]?$/i.exec(line)
+      || /^(?:players?|online)\s*[:：]\s*(\d+)\s*$/i.exec(line)
+      || /^(0)\s+(?:players?|online)$/i.exec(line)
+      || (/^(?:没有玩家|无人在线)$/.test(line) ? ['', '0'] : null)).filter(Boolean);
+  const expected = headers.length === 1 ? Number(headers[0][1]) : null;
   let idsWithoutName = 0;
   for (const line of lines) {
     const found = parsePlayerLine(line);
-    if (found) players.set(found.steam64, found);
+    if (found && !players.has(found.steam64)) players.set(found.steam64, found);
     else if (STEAM_ID.test(line)) idsWithoutName++;
   }
-  const zero = lines.some(line => /\blist of players\s*\(\s*0\s*\)|\b(?:players?|online)\s*[:：]?\s*0\b|\b0\s+(?:players?|online)\b|没有玩家|无人在线/i.test(line));
-  return { players: [...players.values()], complete: players.size > 0 || zero, idsWithoutName };
+  return { players: [...players.values()], complete: expected === players.size && !idsWithoutName, idsWithoutName };
+}
+
+// Keep only pending writes in JS. SQLite indexes supply ordering and paging.
+class PlayerIndex {
+  constructor(db) {
+    this.db = db;
+    this.dirty = new Map();
+    db.exec(`PRAGMA busy_timeout=3000;
+      PRAGMA cache_size=-1024;
+      CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY, seen TEXT, search TEXT, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS by_seen ON history(seen DESC, id);`);
+    this.read = db.prepare('SELECT data FROM history WHERE id=?');
+    this.write = db.prepare('INSERT OR REPLACE INTO history(id,seen,search,data) VALUES (?,?,?,?)');
+    this.count = db.prepare('SELECT count(*) AS n FROM history');
+    this.all = db.prepare('SELECT data FROM history ORDER BY seen DESC,id LIMIT 101 OFFSET ?');
+    this.find = db.prepare('SELECT data FROM history WHERE instr(search,?)>0 ORDER BY seen DESC,id LIMIT 101 OFFSET ?');
+  }
+
+  get(id) {
+    if (this.dirty.has(id)) return this.dirty.get(id);
+    const row = this.read.get(id);
+    return row && JSON.parse(row.data);
+  }
+
+  has(id) { return !!this.get(id); }
+  set(id, row) { this.dirty.set(id, row); }
+  get size() { this.flush(); return this.count.get().n; }
+
+  flush(migrating = false) {
+    if (!this.dirty.size && !migrating) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [id, row] of this.dirty) {
+        this.write.run(id, String(row.updatedAt || ''), searchKey(row), JSON.stringify(row));
+      }
+      if (migrating) this.db.exec('PRAGMA user_version=1');
+      this.db.exec('COMMIT');
+      this.dirty.clear();
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  page(q, offset) {
+    this.flush();
+    return (q ? this.find.all(q, offset) : this.all.all(offset)).map(row => JSON.parse(row.data));
+  }
+}
+
+function searchKey(row) {
+  return `${row.name} ${row.steam64} ${row.ip || ''} ${row.tag || ''}`.toLowerCase();
 }
 
 function connectionIp(details) {
@@ -66,9 +123,40 @@ class PlayerStore {
     this.pendingIpSteam64 = null;
     this.writeQueue = Promise.resolve();
     this.queuedSave = null;
+    this.generation = 0;
+    this.db = null;
   }
 
   async init() {
+    const dbPath = path.join(path.dirname(this.file), 'players.sqlite');
+    let DatabaseSync;
+    try { ({ DatabaseSync } = require('node:sqlite')); }
+    catch (error) {
+      if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error;
+      try { await fs.stat(dbPath); throw new Error('现有玩家数据库需要支持 SQLite 的 Node.js，请使用完整包自带的运行环境'); }
+      catch (check) { if (check.code !== 'ENOENT') throw check; }
+    }
+    if (!DatabaseSync) return this.loadLegacy();
+    await fs.mkdir(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    try {
+      const version = this.db.prepare('PRAGMA user_version').get().user_version;
+      if (version > 1) throw new Error('玩家数据库版本过高');
+      const index = new PlayerIndex(this.db);
+      if (!version) {
+        await this.loadLegacy();
+        for (const [id, row] of this.records) index.set(id, row);
+        index.flush(true);
+      }
+      this.records = index;
+    } catch (error) { this.close(); throw error; }
+  }
+
+  close() {
+    if (this.db) { this.db.close(); this.db = null; this.closed = true; }
+  }
+
+  async loadLegacy() {
     let repaired = false;
     try {
       const data = JSON.parse(await fs.readFile(this.file, 'utf8'));
@@ -85,10 +173,12 @@ class PlayerStore {
         }
       }
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (repaired) await this.queueSave();
+    if (repaired && !this.db) await this.queueSave();
   }
 
   async save() {
+    if (this.closed) throw new Error('玩家数据库已关闭');
+    if (this.db) return this.records.flush();
     const dir = path.dirname(this.file);
     await fs.mkdir(dir, { recursive: true });
     const temp = `${this.file}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -108,18 +198,18 @@ class PlayerStore {
     if (!this.queuedSave) {
       this.queuedSave = this.writeQueue.catch(() => {}).then(() => {
         this.queuedSave = null;
-        return this.save();
+        return this.save().then(() => { this.saveFailed = false; }, error => { this.saveFailed = true; throw error; });
       });
       this.writeQueue = this.queuedSave;
     }
     return this.queuedSave;
   }
 
-  record(player, now = new Date().toISOString()) {
+  record(player, now = new Date().toISOString(), joined = false) {
     const previous = this.records.get(player.steam64);
     const name = usableName(player.name) ? player.name : previous?.name || UNKNOWN_NAME;
     const ip = isIP(player.ip || '') ? player.ip : previous?.ip || null;
-    const changed = !previous || previous.name !== name || previous.ip !== ip;
+    const changed = joined || !previous || previous.name !== name || previous.ip !== ip;
     if (changed) this.records.set(player.steam64, { ...previous, steam64: player.steam64, name, ip,
       firstSeen: previous?.firstSeen || now, updatedAt: now });
     const onlineIndex = this.online.findIndex(row => row.steam64 === player.steam64);
@@ -133,6 +223,7 @@ class PlayerStore {
     const seconds = Math.max(0, Math.floor((now - row.joinedAt) / 1000));
     if (!seconds || seconds < minimumSeconds) return false;
     record.playSeconds = Math.min(2147483647, (record.playSeconds || 0) + seconds);
+    this.records.set(row.steam64, record);
     row.joinedAt += seconds * 1000;
     return true;
   }
@@ -153,6 +244,7 @@ class PlayerStore {
     if (online && playMinutes !== undefined) online.joinedAt = Date.now();
     Object.assign(row, { level, tag: tag.trim(), tagColor: tagColor.toUpperCase(), profileUpdatedAt: new Date().toISOString() });
     if (playMinutes !== undefined) row.playSeconds = playMinutes * 60;
+    this.records.set(steam64, row);
     return this.queueSave();
   }
 
@@ -166,6 +258,7 @@ class PlayerStore {
     const row = this.records.get(steam64);
     if (!row) throw new Error('玩家记录不存在');
     row.badgeColor = color;
+    this.records.set(steam64, row);
     return this.edit(steam64, { tag: name, tagColor: palette[color] });
   }
 
@@ -180,6 +273,7 @@ class PlayerStore {
     }
     const leaving = STEAM_ID.exec(line);
     if (leaving && /\b(?:disconnected|left the server)\b/i.test(line)) {
+      this.generation++;
       const online = this.online.find(row => row.steam64 === leaving[1]);
       const changed = online && this.settleOnline(online);
       this.online = this.online.filter(row => row.steam64 !== leaving[1]);
@@ -191,9 +285,10 @@ class PlayerStore {
     }
     const authenticated = /^(7656119\d{10})@steam authenticated from endpoint\b/i.exec(line);
     if (authenticated) {
+      this.generation++;
       const steam64 = authenticated[1];
       const previous = this.records.get(steam64);
-      const changed = this.record({ steam64, name: previous?.name || UNKNOWN_NAME });
+      const changed = this.record({ steam64, name: previous?.name || UNKNOWN_NAME }, undefined, true);
       if (!this.online.some(row => row.steam64 === steam64)) {
         const record = this.records.get(steam64);
         this.online.push({ steam64, name: record.name, ip: record.ip, joinedAt: Date.now() });
@@ -225,8 +320,9 @@ class PlayerStore {
     }
     const connection = /^Player\s+(.+?)\s+\((7656119\d{10})@steam\)\s+(?:\(\d+\)\s+)?connected\b(.*)$/i.exec(line);
     if (connection) {
+      this.generation++;
       const player = { steam64: connection[2], name: connection[1].trim(), ip: connectionIp(connection[3]) };
-      const changed = this.record(player);
+      const changed = this.record(player, undefined, true);
       if (!this.online.some(row => row.steam64 === player.steam64)) {
         this.online.push({ ...player, name: this.records.get(player.steam64).name, ip: this.records.get(player.steam64).ip, joinedAt: Date.now() });
         this.noteEvent('玩家加入');
@@ -248,8 +344,9 @@ class PlayerStore {
       const name = this.pendingLog.name;
       this.pendingLog = null;
       if (follow) {
+        this.generation++;
         const player = { steam64: follow[1], name, ip: connectionIp(follow[2]) };
-        const changed = this.record(player);
+        const changed = this.record(player, undefined, true);
         if (!this.online.some(row => row.steam64 === player.steam64)) {
           this.online.push({ ...player, name: this.records.get(player.steam64).name, ip: this.records.get(player.steam64).ip, joinedAt: Date.now() });
           this.noteEvent('玩家加入');
@@ -268,14 +365,14 @@ class PlayerStore {
     const snapshot = parseSnapshot(lines);
     this.lastChecked = new Date().toISOString();
     if (!snapshot.complete) {
-      this.error = snapshot.idsWithoutName ? '读取到 Steam64 ID，但未能从同一行识别玩家名称。请检查 players 原始输出。' : '未能识别玩家列表；请检查 players 原始输出。';
+      this.error = '人数和名单不一致或回复不完整，已保留原名单，请重新查询。';
       return snapshot;
     }
     const now = this.lastChecked;
     let changed = false;
     this.error = snapshot.idsWithoutName ? `有 ${snapshot.idsWithoutName} 条玩家记录缺少可识别名称。` : null;
     for (const player of snapshot.players) {
-      if (this.record(player, now)) changed = true;
+      if (this.record(player, now, !this.online.some(row => row.steam64 === player.steam64))) changed = true;
     }
     const previous = new Map(this.online.map(player => [player.steam64, player]));
     for (const online of this.online) if (this.settleOnline(online, Date.now(),
@@ -286,14 +383,27 @@ class PlayerStore {
     return snapshot;
   }
 
-  view(search = '') {
+  async checkpoint() {
+    const now = Date.now();
+    let changed = false;
+    for (const row of this.online) if (this.settleOnline(row, now)) changed = true;
+    if (changed || this.records.dirty?.size || this.saveFailed) await this.queueSave();
+    await this.writeQueue;
+  }
+
+  view(search = '', offset = 0) {
+    offset = Math.max(0, Math.trunc(Number(offset) || 0));
+    if (!Number.isSafeInteger(offset)) offset = 0;
     const q = String(search).trim().toLowerCase().slice(0, 80);
-    const records = [...this.records.values()].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    const records = this.db ? this.records.page(q, offset) : [...this.records.values()]
+      .filter(row => !q || searchKey(row).includes(q))
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+      .slice(offset, offset + 101);
     const live = new Map(this.online.map(row => [row.steam64, row]));
     const project = row => ({ ...row, playSeconds: Math.min(2147483647, (row.playSeconds || 0) +
       (live.has(row.steam64) ? Math.max(0, Math.floor((Date.now() - live.get(row.steam64).joinedAt) / 1000)) : 0)) });
-    return { online: this.online.map(row => project(this.records.get(row.steam64) || row)), known: records.filter(row => !q || `${row.name} ${row.steam64} ${row.ip || ''} ${row.tag || ''}`.toLowerCase().includes(q)).slice(0, 100).map(project),
-      totalKnown: records.length, lastChecked: this.lastChecked,
+    return { online: this.online.map(row => project(this.records.get(row.steam64) || row)), known: records.slice(0, 100).map(project),
+      hasMore: records.length > 100, offset, totalKnown: this.records.size, lastChecked: this.lastChecked,
       lastEventAt: this.lastEventAt, lastEvent: this.lastEvent, error: this.error };
   }
 
@@ -303,6 +413,9 @@ class PlayerStore {
   }
 
   clearOnline() {
+    this.generation++;
+    this.pendingLog = null;
+    this.pendingIpSteam64 = null;
     if (this.online.length) this.noteEvent('在线名单已清空');
     let changed = false;
     for (const row of this.online) if (this.settleOnline(row)) changed = true;

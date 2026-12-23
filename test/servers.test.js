@@ -9,7 +9,11 @@ const { ServerRegistry } = require('../game');
 
 test('migrates the existing server and keeps new server data separate', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'scp-panel-servers-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const registries = [];
+  t.after(() => {
+    for (const r of registries) for (const game of r.games.values()) game.playerStore.close();
+    return fs.rm(root, { recursive: true, force: true });
+  });
   const data = path.join(root, 'data');
   await fs.mkdir(data);
   await fs.writeFile(path.join(data, 'game-control.json'), JSON.stringify({ executable: '', port: 7777 }));
@@ -18,6 +22,7 @@ test('migrates the existing server and keeps new server data separate', async t 
   ] }));
   const roots = { game: path.join(root, 'game'), exiled: path.join(root, 'exiled'), labapi: path.join(root, 'labapi') };
   const registry = new ServerRegistry(data, roots);
+  registries.push(registry);
   await registry.init();
   assert.equal(registry.get('main').playerStore.records.get('76561199169036816').name, '旧服玩家');
   const exe = path.join(root, 'LocalAdmin.exe');
@@ -28,6 +33,7 @@ test('migrates the existing server and keeps new server data separate', async t 
   assert.equal(registry.get(second.id).config.port, 7778);
   await assert.rejects(registry.configure('main', { executable: exe, port: 7778 }), { status: 409 });
   const reopened = new ServerRegistry(data, roots);
+  registries.push(reopened);
   await reopened.init();
   assert.equal(reopened.get('main').playerStore.records.size, 1);
   assert.equal(reopened.get(second.id).config.port, 7778);
@@ -36,8 +42,13 @@ test('migrates the existing server and keeps new server data separate', async t 
 
 test('matches external LocalAdmin processes by game port', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'scp-panel-ports-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const registries = [];
+  t.after(() => {
+    for (const r of registries) for (const game of r.games.values()) game.playerStore.close();
+    return fs.rm(root, { recursive: true, force: true });
+  });
   const registry = new ServerRegistry(root, { game: root, exiled: root, labapi: root });
+  registries.push(registry);
   await registry.init();
   const game = registry.get('main');
   game.config.executable = path.join(root, 'LocalAdmin.exe');

@@ -68,6 +68,23 @@ test('server selection isolates game config files and requires owner to add serv
     const testStatus = await (await call(`/api/game/status?server=${id}`)).json();
     assert.equal(mainStatus.config.port, 7777);
     assert.equal(testStatus.config.port, 7778);
+    const panel = await (await call('/api/panel/version')).json();
+    assert.equal(panel.servers.length, 2);
+    assert.deepEqual(panel.retention, {backupDays:0, auditDays:0});
+    const setRetention = days => call('/api/panel/retention', {method:'POST', body:JSON.stringify({backupDays:days,auditDays:0})});
+    assert.equal((await setRetention(-1)).status,400);
+    assert.equal((await setRetention(30)).status,200);
+    assert.equal((await setRetention(0)).status,200);
+    const stale = await call(`/api/plugins/toggle?server=${id}&targetPort=7777`, {method:'POST',
+      body:JSON.stringify({kind:'labapi-port',name:'Example.dll',enabled:false})});
+    assert.equal(stale.status,409);
+    const fileFolder = path.join(root,'LabAPI','configs','7778','中文 插件');
+    await fs.mkdir(fileFolder,{recursive:true});
+    await fs.writeFile(path.join(fileFolder,'中文 文件.yml'),'value: 99');
+    const download = await call(`/api/file/download?server=${id}&id=${encodeURIComponent('labapi:7778/中文 插件/中文 文件.yml')}`);
+    assert.equal(download.status,200);
+    assert.match(download.headers.get('content-disposition'), /filename\*=UTF-8/i);
+    assert.equal(await download.text(),'value: 99');
     const listing = await (await call(`/api/files?server=${id}`)).json();
     assert.equal(listing.files.some(file => file.id === 'game:7778:config_gameplay.txt'), true);
     assert.equal(listing.files.some(file => file.id === 'game:7777:config_gameplay.txt'), false);

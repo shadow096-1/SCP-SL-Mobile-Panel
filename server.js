@@ -197,6 +197,7 @@ const AUDIT_ACTIONS = Object.freeze({
   'POST /api/player/level': '修改 PlayerLevels 游戏等级',
   'POST /api/player/badge': '修改 PlayerBadge 游戏标签',
   'POST /api/player/admin': '修改游戏管理员组',
+  'POST /api/panel/retention': '修改备份和日志保留期限',
   'POST /api/panel/update': '更新面板',
   'POST /api/plugins/upload': '上传插件',
   'POST /api/plugins/toggle': '更改插件状态',
@@ -248,8 +249,25 @@ async function start() {
   await registry.init();
   const memory = new MemoryMonitor();
   const gameAdminStores = new Map();
+  const retentionFile = path.join(dataDir, 'retention.json');
+  let retention = { backupDays: 0, auditDays: 0 };
+  const validDays = n => Number.isInteger(n) && n >= 0 && n <= 3650;
+  try {
+    const saved = JSON.parse(await fsp.readFile(retentionFile, 'utf8'));
+    if (validDays(saved.backupDays) && validDays(saved.auditDays)) retention = saved;
+  } catch (error) { if (error.code !== 'ENOENT') console.warn('无法读取保留期限，已关闭自动清理'); }
+  let cleaning = false, nextCleanup = 0;
   const housekeeping = setInterval(() => {
     const now = Date.now();
+    for (const game of registry.games.values()) {
+      game.playerStore.checkpoint().catch(error => { game.playerStore.error = `存档失败：${error.message}`; });
+    }
+    if (!cleaning && now >= nextCleanup && (retention.backupDays || retention.auditDays)) {
+      cleaning = true;
+      nextCleanup = now + 86400000;
+      storage.prunePanelFiles(dataDir, [...registry.games.values()].map(game => game.dataDir), retention)
+        .catch(error => console.warn('清理面板文件失败', error.message)).finally(() => { cleaning = false; });
+    }
     for (const [token, entry] of sessions) if (now > entry.expires) sessions.delete(token);
     for (const [ip, entry] of failures) if (now - entry.start > 15 * 60_000) failures.delete(ip);
     for (const [port, entry] of gameAdminStores) {
@@ -356,6 +374,21 @@ async function start() {
       const serverId = url.searchParams.get('server') || 'main';
       const game = registry.get(serverId);
       const serverDataDir = game.dataDir;
+      const selectedPort = game.config.port;
+      if (req.method === 'POST' && updating && url.pathname.startsWith('/api/game/')) {
+        throw new storage.HttpError(409, '面板正在更新，请等待更新完成');
+      }
+      const changePlugin = (kind, name, action) => {
+        const folder = plugins.pluginRoot(roots, kind, selectedPort);
+        const expected = url.searchParams.get('targetPort');
+        return serializeAction(`plugin:${path.join(folder, name).toLowerCase()}`, () => {
+          if ((expected !== null && Number(expected) !== selectedPort) ||
+              registry.get(serverId) !== game || game.config.port !== selectedPort) {
+            throw new storage.HttpError(409, '游戏服已变化，请重新加载插件列表');
+          }
+          return action();
+        });
+      };
       if (res.auditContext) res.auditContext.server = registry.entry(serverId).name;
       if (req.method === 'GET' && url.pathname === '/api/accounts/permissions') { requireOwner(); return send(res, 200, { permissions: PERMISSIONS }); }
       if (req.method === 'GET' && url.pathname === '/api/accounts') { requireOwner(); return send(res, 200, { users: accounts.list() }); }
@@ -398,7 +431,7 @@ async function start() {
         requireFileScope(url.searchParams.get('id'), game.config.port);
         const file = await storage.downloadFile(roots, url.searchParams.get('id'));
         return send(res, 200, file.bytes, 'application/octet-stream', {
-          'Content-Disposition': `attachment; filename="${file.name}"`,
+          'Content-Disposition': `attachment; filename="${file.name.replace(/[^a-zA-Z0-9_.-]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
           'Content-Length': file.bytes.length,
         });
       }
@@ -447,7 +480,7 @@ async function start() {
         requirePermission('server.control');
         const body = await bodyJson(req);
         res.auditContext.target = `${body.minutes} 分钟`;
-        return send(res, 200, await game.configureIdleRestart(body.minutes));
+        return send(res, 200, await serializeAction('servers', () => game.configureIdleRestart(body.minutes, body.recoverCrash)));
       }
       if (req.method === 'POST' && url.pathname === '/api/game/start') { requirePermission('server.control'); return send(res, 200, await game.start()); }
       if (req.method === 'POST' && url.pathname === '/api/game/restart') { requirePermission('server.control'); return send(res, 200, game.restart()); }
@@ -463,7 +496,7 @@ async function start() {
       }
       if (req.method === 'GET' && url.pathname === '/api/players') {
         if (!accounts.can(user, 'players.online') && !accounts.can(user, 'players.records')) throw new storage.HttpError(403, '当前账号没有查看玩家的权限');
-        const result = game.playerStatus(url.searchParams.get('q') || '');
+        const result = game.playerStatus(url.searchParams.get('q') || '', url.searchParams.get('offset'));
         return send(res, 200, accounts.can(user, 'players.records') ? result :
           { online: result.online.map(({ steam64, name }) => ({ steam64, name })), known: [], totalKnown: 0,
             lastChecked: result.lastChecked, lastEventAt: result.lastEventAt, lastEvent: result.lastEvent, error: result.error });
@@ -533,14 +566,30 @@ async function start() {
           body.steam64, body.group, body.revision));
         return send(res, 200, result);
       }
-      if (req.method === 'GET' && url.pathname === '/api/panel/version') { requireOwner(); return send(res, 200, { version: panelVersion, runningServers: registry.list().filter(row => row.mode === 'managed').length }); }
+      if (req.method === 'POST' && url.pathname === '/api/panel/retention') {
+        requireOwner();
+        const { backupDays, auditDays } = await bodyJson(req);
+        if (!validDays(backupDays) || !validDays(auditDays)) throw new storage.HttpError(400, '保留期限应为 0 至 3650 天');
+        return send(res, 200, await serializeAction('retention', async () => {
+          const settings = { backupDays, auditDays };
+          const temp = retentionFile + '.tmp';
+          await fsp.writeFile(temp, JSON.stringify(settings), { mode: 0o600 });
+          await fsp.rename(temp, retentionFile);
+          retention = settings;
+          nextCleanup = 0;
+          return settings;
+        }));
+      }
+      if (req.method === 'GET' && url.pathname === '/api/panel/version') { requireOwner(); return send(res, 200, { version: panelVersion, retention, servers: registry.list(), runningServers: registry.list().filter(row => row.mode !== 'stopped').length }); }
       if (req.method === 'POST' && url.pathname === '/api/panel/update') {
         requireOwner();
         if (updating) throw new storage.HttpError(409, '面板正在更新');
-        if (registry.list().some(row => row.mode === 'managed')) throw new storage.HttpError(409, '请先关闭全部由面板启动的游戏服务器，再更新面板');
+        if (registry.list().some(row => row.mode !== 'stopped')) throw new storage.HttpError(409, '请先关闭全部由面板启动的游戏服务器，再更新面板');
         updating = true;
         try {
           const bytes = await bodyBinary(req, updater.MAX_UPDATE_BYTES, '更新包', '.zip');
+          await Promise.all([...registry.games.values()].map(item => item.playerStore.checkpoint()));
+          if (registry.list().some(row => row.mode !== 'stopped')) throw new storage.HttpError(409, '仍有游戏服务在运行');
           const result = await updater.installUpdate(dataDir, bytes);
           send(res, 200, result);
           await audit.queue.catch(() => {});
@@ -548,7 +597,7 @@ async function start() {
           return;
         } catch (error) { updating = false; throw error; }
       }
-      if (req.method === 'GET' && url.pathname === '/api/plugins') { requirePermission('plugins.read'); return send(res, 200, { plugins: await plugins.list(roots, game.config.port, serverDataDir) }); }
+      if (req.method === 'GET' && url.pathname === '/api/plugins') { requirePermission('plugins.read'); return send(res, 200, { port: selectedPort, plugins: await plugins.list(roots, selectedPort, serverDataDir) }); }
       if (req.method === 'GET' && url.pathname === '/api/plugins/download') {
         requirePermission('plugins.read');
         const kind = url.searchParams.get('kind');
@@ -566,36 +615,36 @@ async function start() {
         requirePermission('plugins.manage');
         const kind = url.searchParams.get('kind');
         const name = url.searchParams.get('name');
-        plugins.pluginRoot(roots, kind, game.config.port);
+        plugins.pluginRoot(roots, kind, selectedPort);
         plugins.validateName(name);
         const bytes = await bodyBinary(req, plugins.MAX_PLUGIN_BYTES);
         const replace = url.searchParams.get('replace') === 'true';
         res.auditContext.target = `${kind} / ${name}${replace ? ' · 替换旧插件' : ''}`;
-        return send(res, 200, await serializeAction(`plugin:${kind}:${game.config.port}:${name}`, () => plugins.upload(roots, serverDataDir, game.config.port, kind, name, bytes, replace)));
+        return send(res, 200, await changePlugin(kind, name, () => plugins.upload(roots, serverDataDir, selectedPort, kind, name, bytes, replace)));
       }
       if (req.method === 'POST' && url.pathname === '/api/plugins/toggle') {
         requirePermission('plugins.manage');
         const body = await bodyJson(req);
         res.auditContext.target = `${body.kind || ''} / ${body.name || ''} · ${body.enabled ? '启用' : '停用'}`;
-        plugins.pluginRoot(roots, body.kind, game.config.port);
+        plugins.pluginRoot(roots, body.kind, selectedPort);
         plugins.validateName(body.name);
-        return send(res, 200, await serializeAction(`plugin:${body.kind}:${game.config.port}:${body.name}`, () => plugins.setEnabled(roots, game.config.port, body.kind, body.name, body.enabled)));
+        return send(res, 200, await changePlugin(body.kind, body.name, () => plugins.setEnabled(roots, selectedPort, body.kind, body.name, body.enabled)));
       }
       if (req.method === 'POST' && url.pathname === '/api/plugins/description') {
         requirePermission('plugins.manage');
         const body = await bodyJson(req);
         res.auditContext.target = `${body.kind || ''} / ${body.name || ''}`;
-        plugins.pluginRoot(roots, body.kind, game.config.port);
+        plugins.pluginRoot(roots, body.kind, selectedPort);
         plugins.validateName(body.name);
-        return send(res, 200, await serializeAction(`plugin:${body.kind}:${game.config.port}:${body.name}`, () => plugins.setDescription(roots, serverDataDir, game.config.port, body.kind, body.name, body.description)));
+        return send(res, 200, await changePlugin(body.kind, body.name, () => plugins.setDescription(roots, serverDataDir, selectedPort, body.kind, body.name, body.description)));
       }
       if (req.method === 'POST' && url.pathname === '/api/plugins/delete') {
         requirePermission('plugins.manage');
         const body = await bodyJson(req);
         res.auditContext.target = `${body.kind || ''} / ${body.name || ''}`;
-        plugins.pluginRoot(roots, body.kind, game.config.port);
+        plugins.pluginRoot(roots, body.kind, selectedPort);
         plugins.validateName(body.name);
-        return send(res, 200, await serializeAction(`plugin:${body.kind}:${game.config.port}:${body.name}`, () => plugins.remove(roots, serverDataDir, game.config.port, body.kind, body.name, body.enabled)));
+        return send(res, 200, await changePlugin(body.kind, body.name, () => plugins.remove(roots, serverDataDir, selectedPort, body.kind, body.name, body.enabled)));
       }
       return fail(res, 404, '页面不存在');
     } catch (error) {
@@ -614,7 +663,14 @@ async function start() {
       ? { pfx: fs.readFileSync(tlsPfx), passphrase: tlsPfxPassword }
       : { cert: fs.readFileSync(tlsCert), key: fs.readFileSync(tlsKey) }, handler)
     : http.createServer(handler);
-  server.once('close', () => clearInterval(housekeeping));
+  server.once('close', () => {
+    clearInterval(housekeeping);
+    for (const game of registry.games.values()) {
+      game.clearIdleRestartTimer();
+      game.cancelRecovery();
+      if (!game.child) game.playerStore.writeQueue.catch(() => {}).then(() => game.playerStore.close());
+    }
+  });
   server.listen(port, host, () => console.log(`SCP:SL 面板已启动：http${hasTls ? 's' : ''}://${host}:${port}`));
   return server;
 }

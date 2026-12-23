@@ -17,9 +17,9 @@ test('the server players command reports an empty list', () => {
 
 test('a player accumulates only their connected sessions', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scp-panel-players-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const store = new PlayerStore(dir);
   await store.init();
+  t.after(() => { store.close(); return fs.rm(dir, { recursive:true, force:true, maxRetries:5 }); });
   const joined = Date.now();
   await store.observeLogLine(`[2026-10-20 19:00:00] ${STEAM_ID}@steam authenticated from endpoint localhost:7777.`);
   await store.observeLogLine(`Nickname of ${STEAM_ID}@steam is now Alice.`);
@@ -45,9 +45,9 @@ test('a player accumulates only their connected sessions', async t => {
 
 test('an incomplete players response does not end a session', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scp-panel-players-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const store = new PlayerStore(dir);
   await store.init();
+  t.after(() => { store.close(); return fs.rm(dir, { recursive:true, force:true, maxRetries:5 }); });
   await store.observeLogLine(`${STEAM_ID}@steam authenticated from endpoint localhost:7777.`);
   await store.observe(['unrelated console message']);
   assert.equal(store.online.length, 1);
@@ -55,10 +55,10 @@ test('an incomplete players response does not end a session', async t => {
 
 test('a player leaving while teammates remain stops only their timer', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scp-panel-players-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const other = '76561198000000001';
   const store = new PlayerStore(dir);
   await store.init();
+  t.after(() => { store.close(); return fs.rm(dir, { recursive:true, force:true, maxRetries:5 }); });
   await store.observeLogLine(`${STEAM_ID}@steam authenticated from endpoint localhost:7777.`);
   await store.observeLogLine(`${other}@steam authenticated from endpoint localhost:7777.`);
   store.online.find(row => row.steam64 === STEAM_ID).joinedAt = Date.now() - 40_400;
@@ -74,9 +74,9 @@ test('a player leaving while teammates remain stops only their timer', async t =
 
 test('connection and departure logs update the online list without a players command', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scp-panel-players-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const store = new PlayerStore(dir);
   await store.init();
+  t.after(() => { store.close(); return fs.rm(dir, { recursive:true, force:true, maxRetries:5 }); });
   await store.observeLogLine(`[2026-10-21 14:29:05.425 +08:00] Nickname of`);
   await store.observeLogLine(`${STEAM_ID}@steam is now Dr. Hannibal Lecter.`);
   await store.observeLogLine('[2026-10-21 14:29:05.435 +08:00] Player Dr. Hannibal Lecter');

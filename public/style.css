@@ -24,3 +24,9 @@
 .memory-row strong{font-size:16px;color:#69edcb;font-variant-numeric:tabular-nums}
 .memory-row small{font-size:11px;color:var(--muted);grid-column:1/-1}
 .memory-card p{margin:12px 0 0;line-height:1.6}
+
+.recover-option,.player-pager{display:flex;align-items:center;gap:10px;font-size:13px;margin-top:14px}
+.recover-option input{width:18px;height:18px;flex:none;accent-color:#69edcb}
+.player-pager{justify-content:space-between}
+.memory-row canvas{grid-column:1/-1;display:block;width:100%;height:48px;background:#0b1623;border-radius:6px}
+.memory-row .growth-note{color:#ffca70;font-size:13px}

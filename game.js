@@ -70,13 +70,14 @@ class GameManager {
     this.pendingEdits = [];
     this.pendingError = null;
     this.pendingLock = Promise.resolve();
+    this.finishing = false;
     this.pendingScheduleSent = false;
     this.pendingExitRequested = false;
     this.restartAfterPending = false;
     this.applyAfterExit = false;
     this.configFile = path.join(dataDir, 'game-control.json');
     this.config = { executable: '', port: 7777, playersCommand: 'players', consoleEncoding: 'auto', idleRestartMinutes: 1440,
-      idleRestartCustomized: false };
+      idleRestartCustomized: false, recoverCrash: false };
     this.child = null;
     this.started = 0;
     this.ready = false;
@@ -87,6 +88,12 @@ class GameManager {
     this.cpuSample = null;
     this.playerStore = new PlayerStore(dataDir);
     this.playerQuery = null;
+    this.queryWaitMs = 1700;
+    this.verifyingIdle = false;
+    this.crashTimer = null;
+    this.crashTimes = [];
+    this.stopRequested = false;
+    this.lastExit = null;
     this.idleSince = null;
     this.idleRestartTimer = null;
     this.idleRestartTriggered = false;
@@ -98,7 +105,7 @@ class GameManager {
     try {
       const saved = JSON.parse(await fs.readFile(this.configFile, 'utf8'));
       if (typeof saved.executable === 'string' && Number.isInteger(saved.port)) {
-        this.config = { executable: saved.executable, port: saved.port,
+        this.config = { executable: saved.executable, port: saved.port, recoverCrash: saved.recoverCrash === true,
           playersCommand: typeof saved.playersCommand === 'string' && /^[A-Za-z0-9_ ]{1,80}$/.test(saved.playersCommand) ? saved.playersCommand : 'players',
           consoleEncoding: CONSOLE_ENCODINGS.has(saved.consoleEncoding) ? saved.consoleEncoding : 'auto',
           idleRestartMinutes: Number.isInteger(saved.idleRestartMinutes) && saved.idleRestartMinutes >= 0 && saved.idleRestartMinutes <= 1440
@@ -226,7 +233,7 @@ class GameManager {
   }
 
   async configure(executable, port, playersCommand = 'players', consoleEncoding = 'auto') {
-    if (this.child || this.starting) throw new HttpError(409, '请先停止由面板管理的游戏服务');
+    if (this.child || this.starting || this.crashTimer || this.finishing) throw new HttpError(409, '请先停止由面板管理的游戏服务');
     if (typeof executable !== 'string' || !path.isAbsolute(executable) || path.basename(executable).toLowerCase() !== 'localadmin.exe') {
       throw new HttpError(400, '请输入服务器上 LocalAdmin.exe 的完整路径');
     }
@@ -236,23 +243,56 @@ class GameManager {
     const info = await fs.stat(executable).catch(() => null);
     if (!info?.isFile()) throw new HttpError(400, '服务器上找不到 LocalAdmin.exe');
     await fs.mkdir(this.dataDir, { recursive: true });
-    this.config = { executable: path.resolve(executable), port, playersCommand: playersCommand.trim(), consoleEncoding,
+    this.config = { executable: path.resolve(executable), port, recoverCrash: this.config.recoverCrash, playersCommand: playersCommand.trim(), consoleEncoding,
       idleRestartMinutes: this.config.idleRestartMinutes, idleRestartCustomized: this.config.idleRestartCustomized };
     await fs.writeFile(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
     return this.config;
   }
 
-  async configureIdleRestart(minutes) {
+  async configureIdleRestart(minutes, recoverCrash = this.config.recoverCrash) {
     if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) {
       throw new HttpError(400, '无人自动重启时长必须是 0 到 1440 分钟的整数');
     }
-    this.config.idleRestartMinutes = minutes;
-    this.config.idleRestartCustomized = true;
-    await fs.writeFile(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
+    if (typeof recoverCrash !== 'boolean') throw new HttpError(400, '异常重启设置无效');
+    const next = { ...this.config, idleRestartMinutes: minutes, idleRestartCustomized: true, recoverCrash };
+    await fs.writeFile(this.configFile, JSON.stringify(next, null, 2), { mode: 0o600 });
+    this.config = next;
+    if (!recoverCrash) this.cancelRecovery();
+    this.idleRestartError = null;
     this.clearIdleRestartTimer();
     this.idleSince = null;
     this.updateIdleRestart();
     return { minutes };
+  }
+
+  cancelRecovery() {
+    if (this.crashTimer) clearTimeout(this.crashTimer);
+    this.crashTimer = null;
+    if (this.lastExit) this.lastExit.retry = null;
+  }
+
+  scheduleRecovery(code, signal) {
+    if (this.stopRequested || (!signal && code === 0)) return;
+    const now = Date.now();
+    this.lastExit = { at: now, code, signal, retry: null };
+    if (!this.config.recoverCrash || this.crashTimer) return;
+    this.crashTimes = this.crashTimes.filter(time => now - time < 600_000);
+    if (this.crashTimes.length >= 3) {
+      this.lastExit.error = '10 分钟内已尝试恢复 3 次，请检查控制台后手动启动。';
+      return;
+    }
+    this.crashTimes.push(now);
+    this.lastExit.retry = now + 30_000;
+    this.crashTimer = setTimeout(() => {
+      this.crashTimer = null;
+      this.lastExit.retry = null;
+      if (this.child || this.starting || this.stopRequested || !this.config.recoverCrash) return;
+      this.start().catch(error => {
+        if (this.lastExit) this.lastExit.error = error.message;
+        this.append(`[面板] 异常退出后恢复失败：${error.message}\n`);
+      });
+    }, 30_000);
+    this.crashTimer.unref?.();
   }
 
   clearIdleRestartTimer() {
@@ -273,15 +313,32 @@ class GameManager {
       this.idleSince = null;
       return;
     }
-    if (this.idleRestartTriggered || this.idleRestartTimer) return;
+    if (this.idleRestartTriggered || this.idleRestartTimer || this.verifyingIdle) return;
     this.idleSince ||= Date.now();
     const delay = Math.max(1, this.idleSince + this.config.idleRestartMinutes * 60_000 - Date.now());
-    this.idleRestartTimer = setTimeout(() => {
+    this.idleRestartTimer = setTimeout(async () => {
       this.idleRestartTimer = null;
       if (!this.child || !this.ready || this.playerStore.online.length || this.idleRestartTriggered) {
         this.updateIdleRestart();
         return;
       }
+      const child = this.child, since = this.idleSince, generation = this.playerStore.generation;
+      this.verifyingIdle = true;
+      let empty = false;
+      try {
+        if (!this.playerQuery) empty = (await this.players()).confirmedEmpty;
+      } catch { /* Fail closed when LocalAdmin cannot be queried. */ }
+      finally { this.verifyingIdle = false; }
+      if (child !== this.child || !this.ready || since !== this.idleSince || !this.config.idleRestartMinutes ||
+          this.playerStore.generation !== generation || this.playerStore.online.length || !empty) {
+        if (child === this.child && !empty && this.ready && !this.playerStore.online.length) {
+          this.idleRestartError = '未能确认无人在线，已跳过重启并重新计时。';
+          this.idleSince = null;
+        }
+        this.updateIdleRestart();
+        return;
+      }
+      this.idleRestartError = null;
       this.idleRestartTriggered = true;
       this.restartAfterPending = true;
       try {
@@ -375,7 +432,12 @@ class GameManager {
         this.pendingExitRequested = true;
         try { this.sendCommand('exit'); } catch (error) { this.pendingError = error.message; }
       }
-      const write = this.playerStore.observeLogLine(line);
+      let write;
+      try { write = this.playerStore.observeLogLine(line); }
+      catch (error) {
+        this.playerStore.generation++;
+        this.playerStore.error = `读取玩家记录失败：${error.message}`;
+      }
       if (write && write !== this.observedWrite) {
         this.observedWrite = write;
         write.catch(error => { this.playerStore.error = `保存玩家记录失败：${error.message}`; });
@@ -386,7 +448,8 @@ class GameManager {
   }
 
   async start(preserveIdleRestart = false) {
-    if (this.starting) throw new HttpError(409, '游戏服务正在启动中');
+    if (this.starting || this.finishing) throw new HttpError(409, '游戏服务正在启动或保存修改');
+    this.cancelRecovery();
     this.starting = true;
     try { return await this.launch(preserveIdleRestart); }
     finally { this.starting = false; }
@@ -404,6 +467,7 @@ class GameManager {
     const child = spawn(this.config.executable, [String(this.config.port), '--noSetCursor', '--noTerminalTitle', '--disableTrueColor'], {
       cwd: path.dirname(this.config.executable), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
+    this.stopRequested = false;
     this.child = child;
     this.started = Date.now();
     this.ready = false;
@@ -414,6 +478,7 @@ class GameManager {
     this.pendingScheduleSent = false;
     this.pendingExitRequested = false;
     this.pending = '';
+    this.lastExit = null;
     this.append(`[面板] 正在启动 LocalAdmin.exe，游戏端口 ${this.config.port}\n`);
     const stdoutDecoder = new ConsoleLineDecoder(this.config.consoleEncoding);
     const stderrDecoder = new ConsoleLineDecoder(this.config.consoleEncoding);
@@ -424,7 +489,8 @@ class GameManager {
     child.stdin.on('error', error => this.append(`[面板] 向 LocalAdmin 发送命令失败：${error.message}\n`));
     child.stdout.on('error', () => {});
     child.stderr.on('error', () => {});
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
+      if (this.child !== child) return;
       stdoutDecoder.flush().forEach(line => this.append(line));
       stderrDecoder.flush().forEach(line => this.append(line));
       this.append(`[面板] LocalAdmin 已退出（代码 ${code ?? '无'}，信号 ${signal ?? '无'}）\n`);
@@ -441,8 +507,10 @@ class GameManager {
       this.applyAfterExit = false;
       this.pendingScheduleSent = false;
       this.pendingExitRequested = false;
+      if (!shouldApply) this.scheduleRecovery(code, signal);
       if (shouldApply && this.pendingStatus().count) {
-        this.applyPending().then(async () => {
+        this.finishing = true;
+        this.applyPending().finally(() => { this.finishing = false; }).then(async () => {
           if (shouldRestart) await this.start(preserveIdleRestart);
         }).catch(error => {
           this.pendingError = `自动应用或重启失败：${error.message}`;
@@ -467,6 +535,7 @@ class GameManager {
   sendCommand(command) {
     if (!this.child || !this.child.stdin.writable) throw new HttpError(409, '请先从面板启动游戏服务');
     this.child.stdin.write(encodeQqConsoleCommand(command) + '\n');
+    if (/^exit$/i.test(command.trim())) this.stopRequested = true;
   }
 
   restart() {
@@ -488,6 +557,12 @@ class GameManager {
   }
 
   stop() {
+    if (this.crashTimer && !this.child) {
+      this.cancelRecovery();
+      this.stopRequested = true;
+      this.lastExit = null;
+      return { accepted: true };
+    }
     this.sendCommand('exit');
     this.restartAfterPending = false;
     this.pendingScheduleSent = false;
@@ -503,19 +578,23 @@ class GameManager {
   async players() {
     if (this.playerQuery) return this.playerQuery;
     this.playerQuery = (async () => {
-      const before = this.sequence;
+      const before = this.sequence, generation = this.playerStore.generation, child = this.child;
       this.sendCommand(this.config.playersCommand);
-      await new Promise(resolve => setTimeout(resolve, 1700));
+      await new Promise(resolve => setTimeout(resolve, this.queryWaitMs));
       const lines = this.lines.filter(line => line.sequence > before).map(line => line.text);
-      await this.playerStore.observe(lines);
+      const fresh = () => child === this.child && generation === this.playerStore.generation;
+      let snapshot;
+      if (fresh() && this.sequence - before <= this.lines.length) snapshot = await this.playerStore.observe(lines);
+      else this.playerStore.error = '查询期间名单发生变化或输出过多，已保留实时记录。';
       this.updateIdleRestart();
-      return { lines, ...this.playerStore.view() };
+      const confirmedEmpty = !!(fresh() && snapshot?.complete && !snapshot.players.length && !this.playerStore.online.length);
+      return { lines, confirmedEmpty, ...this.playerStore.view() };
     })();
     try { return await this.playerQuery; }
     finally { this.playerQuery = null; }
   }
 
-  playerStatus(search = '') { return this.playerStore.view(search); }
+  playerStatus(search = '', offset = 0) { return this.playerStore.view(search, offset); }
 
   logs(after = 0, limit = 200) {
     if (after > this.sequence) after = 0;
@@ -542,6 +621,8 @@ class GameManager {
     this.cpuSample = ticks;
     return {
       config: this.config,
+      lastExit: this.lastExit,
+      starting: this.starting || this.finishing,
       mode: this.child ? 'managed' : external.length ? 'external' : 'stopped',
       ready: this.ready,
       pid: this.child?.pid || external[0]?.pid || null,
@@ -594,6 +675,16 @@ function processTreeBytes(rows, roots) {
   return totals;
 }
 
+function trackMemory(old, bytes, now) {
+  const history = (old?.history || []).filter(row => row.at > now - 3600_000);
+  if (bytes !== null && (!history.length || now - history.at(-1).at >= 60_000)) history.push({ at: now, bytes });
+  const recent = history.filter(row => row.at >= now - 11 * 60_000);
+  const growth = recent.length >= 8 && recent.at(-1).at - recent[0].at >= 9 * 60_000
+    ? recent.at(-1).bytes - recent[0].bytes : 0;
+  return { bytes, first: old?.first ?? bytes, at: now, history: history.slice(-60),
+    warning: bytes !== null && growth >= 256 * 1024 ** 2 ? `近约 10 分钟增长 ${Math.round(growth / 1024 ** 2)} MB，请检查负载。` : null };
+}
+
 class MemoryMonitor {
   constructor(read = readWorkingSets) {
     this.read = read;
@@ -615,7 +706,7 @@ class MemoryMonitor {
           for (const game of games) {
             const bytes = totals.get(game.pid) ?? null;
             const old = this.samples.get(key(game));
-            samples.set(key(game), { bytes, first: old?.first ?? bytes, at: Date.now() });
+            samples.set(key(game), trackMemory(old, bytes, Date.now()));
           }
           this.samples = samples;
         }).finally(() => {
@@ -624,8 +715,8 @@ class MemoryMonitor {
         });
     }
     const bytes = process.memoryUsage.rss();
-    this.panelStart ??= bytes;
-    return { panel: { bytes, first: this.panelStart }, games: games.map(game => ({
+    this.panel = trackMemory(this.panel, bytes, Date.now());
+    return { panel: this.panel, games: games.map(game => ({
       name: game.name, port: game.port, ...this.samples.get(key(game)),
     })) };
   }
@@ -668,7 +759,7 @@ class ServerRegistry {
     return this.entries.map(row => {
       const game = this.games.get(row.id);
       return { ...row, port: game?.config.port || 7777, executable: game?.config.executable || '',
-        mode: game?.child || game?.starting ? 'managed' : 'stopped' };
+        mode: game?.crashTimer ? 'recovering' : game?.child || game?.starting || game?.finishing ? 'managed' : 'stopped' };
     });
   }
 
@@ -717,11 +808,12 @@ class ServerRegistry {
     const game = new GameManager(this.folder(id), this.roots);
     game.managedPids = () => new Set([...this.games.values()].map(item => item.child?.pid).filter(Boolean));
     await game.init();
-    await game.configure(executable, port, playersCommand, consoleEncoding);
+    try { await game.configure(executable, port, playersCommand, consoleEncoding); }
+    catch (error) { game.playerStore.close(); throw error; }
     this.games.set(id, game);
     this.entries.push({ id, name });
     try { await this.save(); }
-    catch (error) { this.entries.pop(); this.games.delete(id); throw error; }
+    catch (error) { this.entries.pop(); this.games.delete(id); game.playerStore.close(); throw error; }
     return { id, name, ...game.config };
   }
 
@@ -743,16 +835,19 @@ class ServerRegistry {
   async remove(id) {
     if (id === 'main') throw new HttpError(409, '不能删除默认服务器');
     const game = this.get(id);
-    if (game.child || game.starting) throw new HttpError(409, '请先关闭这台游戏服务器');
+    if (game.child || game.starting || game.crashTimer || game.finishing) throw new HttpError(409, '请先关闭这台游戏服务器');
     if ((await game.externalProcesses()).length) throw new HttpError(409, '检测到这台游戏服务器仍在原窗口运行');
+    if (game.child || game.starting || game.crashTimer || game.finishing) throw new HttpError(409, '服务器状态已改变');
     const entry = this.entry(id);
     this.entries = this.entries.filter(row => row.id !== id);
     this.games.delete(id);
     try { await this.save(); }
     catch (error) { this.entries.push(entry); this.games.set(id, game); throw error; }
+    await game.playerStore.writeQueue.catch(() => {});
+    game.playerStore.close();
     // Keep files and player history on disk so an accidental removal can be recovered.
     return { ok: true };
   }
 }
 
-module.exports = { MemoryMonitor, GameManager, ServerRegistry, ConsoleLineDecoder, encodeQqConsoleCommand };
+module.exports = { trackMemory, MemoryMonitor, GameManager, ServerRegistry, ConsoleLineDecoder, encodeQqConsoleCommand };

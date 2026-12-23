@@ -100,7 +100,7 @@ async function list(roots, port, dataDir) {
     catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     for (const entry of entries) {
       if (!entry.isFile()) continue;
-      const enabled = !entry.name.endsWith('.dll.disabled');
+      const enabled = !/\.dll\.disabled$/i.test(entry.name);
       const name = enabled ? entry.name : entry.name.slice(0, -'.disabled'.length);
       if (!NAME.test(name) || name.includes('..')) continue;
       const full = path.join(root, entry.name);
